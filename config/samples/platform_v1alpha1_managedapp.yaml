@@ -1,0 +1,10 @@
+apiVersion: platform.bosun.dev/v1alpha1
+kind: ManagedApp
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: managedapp-sample
+spec:
+  image: nginx:1.27-alpine
+  # replicas is omitted on purpose: the CRD defaults it to 1, so a read-back of
+  # this object shows the API server applying the default.

@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: drift check (go mod tidy, generate, manifests)
+        run: |
+          go mod tidy
+          make generate manifests
+          # Stage first: a bare `git diff` only sees tracked files, so a newly
+          # generated-but-never-committed manifest (a new CRD from `kubebuilder
+          # create api`) would leave the check green. Diffing the index against
+          # HEAD catches additions too, and still prints what drifted.
+          git add -A
+          git diff --cached --exit-code
+      - name: vet
+        run: make vet
+      - name: build
+        run: make build
+      - name: test
+        run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: golangci-lint
+        run: make lint

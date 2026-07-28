@@ -1,0 +1,64 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: managedapps.platform.bosun.dev
+spec:
+  group: platform.bosun.dev
+  names:
+    kind: ManagedApp
+    listKind: ManagedAppList
+    plural: managedapps
+    singular: managedapp
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ManagedApp declares an application the operator owns. The API carries desired
+          state only; observed state arrives with the reconciler that reports it.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of ManagedApp
+            properties:
+              image:
+                description: Image is the container image the application runs, including
+                  its tag.
+                minLength: 1
+                type: string
+              replicas:
+                default: 1
+                description: |-
+                  Replicas is the desired number of pods. Zero is legal: it scales the
+                  application to nothing without deleting its configuration.
+                format: int32
+                minimum: 0
+                type: integer
+            required:
+            - image
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true

@@ -1,0 +1,35 @@
+# Learning notes
+
+Bosun is a Go-learning project as much as a portfolio one. Where
+[`docs/adr/`](../adr/) records *what* was decided and why, these notes record
+*what was learned building it* — the language mechanics behind the code, the
+failure modes it avoids, and the bugs a newcomer to Go would plausibly have
+written instead.
+
+One note per milestone (or per non-trivial design decision that earns one).
+Numbering is sequential at creation (`NNNN-kebab-title.md`). Unlike ADRs, these
+are **not** immutable: a note may be corrected or extended if it turns out to be
+wrong, since it documents understanding rather than a commitment.
+
+Each note follows the same shape:
+
+```markdown
+1. What we built          — the feature, in plain language
+2. The design decision    — the problem, the choice, the alternatives that lost
+3. Language deep-dive     — the instructive snippets, line by line
+4. What would break       — failure modes handled, and the bugs avoided
+5. Compared to what you know — mapped onto Java/TypeScript/Python, and where that breaks
+6. Gotchas & idioms       — the non-obvious stuff, only what this code touches
+7. Check yourself         — exercises, answers in a collapsed block
+8. Further reading        — authoritative sources
+```
+
+Notes cite real code as `file:line` against the commit that introduced them, so
+a line reference may drift as the file changes; the surrounding quote is the
+durable part.
+
+## Index
+
+| # | Title | Milestone | Concepts |
+|---|-------|-----------|----------|
+| [0001](0001-m0-api-machinery-and-what-tests-prove.md) | The API machinery, and what a test actually proves | M0 | `*int32` as a three-valued field · generated deepcopy & the `runtime.Object` contract · `SchemeBuilder` and pointer-receiver method values · `TestMain`/`os.Exit`/`defer` · typed clients vs `unstructured` · negative controls and false-green verification |

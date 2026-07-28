@@ -1,0 +1,75 @@
+# Bosun developer Makefile. Build and codegen need only the Go toolchain (tools
+# come from go.mod tool directives); the dev-* targets need kind and kubectl.
+
+# LOCALBIN must be absolute: setup-envtest prints an asset path relative to
+# --bin-dir, and `go test` runs with cwd set to each package's directory.
+LOCALBIN := $(CURDIR)/bin
+
+# Bump alongside k8s.io/api so tests run against the API server they compile for.
+ENVTEST_K8S_VERSION ?= 1.36.2
+KIND_CLUSTER        ?= bosun-dev
+
+# kind on this host talks to podman; the default belongs to the recipe, not to
+# something a developer has to remember to export. `?=` so a docker-only host can
+# still override it from the environment.
+KIND_EXPERIMENTAL_PROVIDER ?= podman
+export KIND_EXPERIMENTAL_PROVIDER
+
+.PHONY: all build generate manifests test vet lint tidy dev-up dev-install dev-run dev-down clean
+
+all: build
+
+## build: compile the manager binary into ./bin
+build:
+	go build -o $(LOCALBIN)/manager ./cmd
+
+## generate: regenerate DeepCopy methods for the API types
+## (deliberately not a prerequisite of build/test: generation is explicit, and drift is a CI failure)
+generate:
+	go tool controller-gen object paths="./api/..."
+
+## manifests: regenerate the CRD YAML from the API types
+manifests:
+	go tool controller-gen crd paths="./api/..." output:crd:artifacts:config=config/crd/bases
+
+## test: run the full test suite with the race detector against envtest assets
+## The assets land in a shell variable first: inlining the substitution into the
+## environment prefix discards its exit status, so a failed fetch would leave
+## KUBEBUILDER_ASSETS empty, silently skip every API-server case and still exit 0.
+## -count=1 for the same reason — a cached PASS is the other way this target can
+## report success without having started a control plane.
+test:
+	ASSETS=$$(go tool setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path) && \
+		KUBEBUILDER_ASSETS=$$ASSETS go test -race -count=1 ./...
+
+## vet: run go vet across all packages
+vet:
+	go vet ./...
+
+## lint: run golangci-lint (see .golangci.yml)
+lint:
+	go tool golangci-lint run
+
+## tidy: sync go.mod/go.sum
+tidy:
+	go mod tidy
+
+## dev-up: create the local kind cluster (--wait turns a hung start into a failure)
+dev-up:
+	kind create cluster --name $(KIND_CLUSTER) --wait 120s
+
+## dev-install: apply the CRDs to the cluster in the current kubectl context
+dev-install:
+	kubectl apply -k config/crd
+
+## dev-run: run the manager out-of-cluster against the current kubectl context
+dev-run:
+	go run ./cmd
+
+## dev-down: delete the local kind cluster
+dev-down:
+	kind delete cluster --name $(KIND_CLUSTER)
+
+## clean: remove build output and downloaded envtest assets
+clean:
+	rm -rf $(LOCALBIN)

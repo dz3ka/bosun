@@ -1,0 +1,4 @@
+# CRD overlay applied by `make dev-install`. It is self-contained: M0 has no
+# conversion webhook, so there is nothing to patch a service name into.
+resources:
+- bases/platform.bosun.dev_managedapps.yaml
