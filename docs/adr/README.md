@@ -49,3 +49,5 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0008](0008-conditions-derived-from-rollout-state.md) | `Ready` and `Progressing` are derived from rollout state, not object existence | Accepted |
 | [0009](0009-createorupdate-now-server-side-apply-in-m2.md) | Owned objects use `CreateOrUpdate`; server-side apply waits for M2 | Accepted |
 | [0010](0010-no-degraded-condition-in-m1.md) | No `Degraded` condition in M1, deferred behind a named trigger | Accepted |
+| [0011](0011-mid-phase-context-self-estimation.md) | The agent pipeline self-estimates context mid-phase rather than waiting for the guard | Accepted |
+| [0012](0012-design-flaws-route-back-through-design.md) | A design-traced review finding goes back through design, never a hand-authored fix | Accepted |
