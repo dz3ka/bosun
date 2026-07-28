@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -147,6 +148,39 @@ func TestManagedAppPreservesExplicitZeroReplicas(t *testing.T) {
 	}
 }
 
+// Port is defaulted rather than required because most images listen somewhere
+// conventional; the default is what lets a two-line spec still yield a Service.
+func TestManagedAppPortDefaulting(t *testing.T) {
+	tests := []struct {
+		name string
+		spec platformv1alpha1.ManagedAppSpec
+		want int32
+	}{
+		{
+			name: "omitted port defaults to 8080",
+			spec: platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"},
+			want: 8080,
+		},
+		{
+			name: "explicit port survives the round trip",
+			spec: platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27", Port: int32Ptr(80)},
+			want: 80,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := createAndRead(t.Context(), t, tc.spec)
+
+			if stored.Spec.Port == nil {
+				t.Fatalf("stored Port = nil, want %d", tc.want)
+			}
+			if *stored.Spec.Port != tc.want {
+				t.Errorf("stored Port = %d, want %d", *stored.Spec.Port, tc.want)
+			}
+		})
+	}
+}
+
 func TestManagedAppRoundTripsSpecUnchanged(t *testing.T) {
 	spec := platformv1alpha1.ManagedAppSpec{Image: "ghcr.io/dz3ka/bosun:v0.1.0", Replicas: int32Ptr(3)}
 
@@ -197,6 +231,26 @@ func TestManagedAppRejectsSpecViolatingSchema(t *testing.T) {
 				})
 			},
 		},
+		{
+			// 0 and 65536 sit one step outside the TCP port range; a Service
+			// built from either would be rejected far later, at reconcile time.
+			name: "port below the TCP range violates Minimum",
+			object: func() client.Object {
+				return newManagedApp(platformv1alpha1.ManagedAppSpec{
+					Image: "nginx:1.27",
+					Port:  int32Ptr(0),
+				})
+			},
+		},
+		{
+			name: "port above the TCP range violates Maximum",
+			object: func() client.Object {
+				return newManagedApp(platformv1alpha1.ManagedAppSpec{
+					Image: "nginx:1.27",
+					Port:  int32Ptr(65536),
+				})
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,4 +282,88 @@ func managedAppWithoutSpec() client.Object {
 	app.SetNamespace(testNamespace)
 	app.SetGenerateName("bosun-test-")
 	return app
+}
+
+// The status subresource is what keeps the reconciler from fighting whoever
+// edits the spec: status reaches the server only through /status, so a client
+// PUTting the whole object cannot clobber observed state, and the reconciler
+// writing status cannot revert a spec change it has not seen yet. Both halves
+// of that split are asserted here, because only the pairing proves the
+// subresource is live — a CRD without it would pass the second check alone.
+func TestManagedAppStatusIsWritableOnlyThroughTheStatusSubresource(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+
+	app := newManagedApp(platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := c.Create(ctx, app); err != nil {
+		t.Fatalf("create ManagedApp: %v", err)
+	}
+	key := client.ObjectKeyFromObject(app)
+
+	setStatus(t, app)
+	if err := c.Update(ctx, app); err != nil {
+		t.Fatalf("update ManagedApp: %v", err)
+	}
+
+	var afterUpdate platformv1alpha1.ManagedApp
+	if err := c.Get(ctx, key, &afterUpdate); err != nil {
+		t.Fatalf("get ManagedApp %s after Update: %v", key.Name, err)
+	}
+	if afterUpdate.Status.ObservedGeneration != 0 {
+		t.Errorf("ObservedGeneration after main-resource Update = %d, want 0 (the API server drops status)",
+			afterUpdate.Status.ObservedGeneration)
+	}
+	if got := len(afterUpdate.Status.Conditions); got != 0 {
+		t.Errorf("condition count after main-resource Update = %d, want 0 (the API server drops status)", got)
+	}
+
+	setStatus(t, &afterUpdate)
+	if err := c.Status().Update(ctx, &afterUpdate); err != nil {
+		t.Fatalf("update ManagedApp status: %v", err)
+	}
+
+	var afterStatusUpdate platformv1alpha1.ManagedApp
+	if err := c.Get(ctx, key, &afterStatusUpdate); err != nil {
+		t.Fatalf("get ManagedApp %s after Status().Update: %v", key.Name, err)
+	}
+	if want := afterUpdate.Generation; afterStatusUpdate.Status.ObservedGeneration != want {
+		t.Errorf("ObservedGeneration = %d, want %d", afterStatusUpdate.Status.ObservedGeneration, want)
+	}
+
+	ready := meta.FindStatusCondition(afterStatusUpdate.Status.Conditions, platformv1alpha1.ConditionReady)
+	if ready == nil {
+		t.Fatalf("no %q condition, want one", platformv1alpha1.ConditionReady)
+	}
+	if ready.Status != metav1.ConditionTrue {
+		t.Errorf("%s condition status = %q, want %q", platformv1alpha1.ConditionReady, ready.Status, metav1.ConditionTrue)
+	}
+	if ready.Reason != readyReason {
+		t.Errorf("%s condition reason = %q, want %q", platformv1alpha1.ConditionReady, ready.Reason, readyReason)
+	}
+
+	if progressing := meta.FindStatusCondition(afterStatusUpdate.Status.Conditions, platformv1alpha1.ConditionProgressing); progressing == nil {
+		t.Errorf("no %q condition, want one", platformv1alpha1.ConditionProgressing)
+	}
+}
+
+// readyReason stands in for the reason the reconciler will supply; the API
+// package deliberately owns condition types only, not reasons.
+const readyReason = "AllReplicasAvailable"
+
+// setStatus fills every status field so a dropped write is observable in both
+// the scalar and the list-typed half of the struct.
+func setStatus(t *testing.T, app *platformv1alpha1.ManagedApp) {
+	t.Helper()
+	app.Status.ObservedGeneration = app.Generation
+	meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
+		Type:    platformv1alpha1.ConditionReady,
+		Status:  metav1.ConditionTrue,
+		Reason:  readyReason,
+		Message: "1/1 replicas available",
+	})
+	meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
+		Type:   platformv1alpha1.ConditionProgressing,
+		Status: metav1.ConditionFalse,
+		Reason: "RolloutComplete",
+	})
 }

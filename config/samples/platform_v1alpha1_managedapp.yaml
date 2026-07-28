@@ -6,5 +6,12 @@ metadata:
   name: managedapp-sample
 spec:
   image: nginx:1.27-alpine
+  # port is optional too, but omitting it here would be a bug rather than a
+  # demonstration: it defaults to 8080 (legal range 1-65535) and this image
+  # serves on 80, so the Deployment and Service would both be built around a
+  # port nothing listens on.
+  port: 80
   # replicas is omitted on purpose: the CRD defaults it to 1, so a read-back of
-  # this object shows the API server applying the default.
+  # this object shows the API server applying the default. That is what makes
+  # the two fields worth reading together — both are silently defaulted, and the
+  # default is only harmless when it happens to match the image.

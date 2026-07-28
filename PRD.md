@@ -65,7 +65,7 @@ Core flow: PR opened → CI builds images → preview `PaymentStack` applied →
 
 ## 7. Architecture overview
 
-Single Go module, kubebuilder layout: `api/` (CRD types), `controllers/` (ManagedApp, PaymentStack), `internal/builders` (object construction), `internal/conditions`, `cmd/bosunctl`. Dependencies deliberately boring and industry-standard: controller-runtime, CloudNativePG for Postgres, Redpanda operator or topic controller, External Secrets Operator, ArgoCD, kube-prometheus-stack.
+Single Go module, kubebuilder layout: `api/` (CRD types), `internal/controller/` (ManagedApp, PaymentStack), `internal/builders` (object construction), `internal/conditions`, `cmd/bosunctl`. Dependencies deliberately boring and industry-standard: controller-runtime, CloudNativePG for Postgres, Redpanda operator or topic controller, External Secrets Operator, ArgoCD, kube-prometheus-stack.
 
 Design tension to showcase (and write up): composing third-party operators vs. owning resources directly — `PaymentStack` orchestrates other operators' CRDs, which is exactly how real platforms are built.
 
@@ -75,7 +75,7 @@ ADR seeds: CRD granularity (one fat CRD vs. composition), server-side apply vs. 
 
 | # | Milestone | Key Go learning objectives |
 |---|-----------|---------------------------|
-| M0 | kubebuilder scaffold, kind/k3d dev env, CI with envtest, first 3 ADRs | Code generation, deepcopy, scheme/runtime.Object machinery |
+| M0 | kubebuilder scaffold, kind/k3d dev env, CI with envtest, first ADRs | Code generation, deepcopy, scheme/runtime.Object machinery |
 | M1 | `ManagedApp` controller (Deployment/Service) with conditions | Reconcile loop model, client-go caching/informers via controller-runtime, error semantics driving requeues |
 | M2 | Server-side apply, owner refs, finalizers, ordered teardown | Structs vs. unstructured, apply-configuration types, defer patterns in teardown |
 | M3 | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics | Composing external CRDs, watch mappings (`Owns`/`Watches`), cross-resource status aggregation |

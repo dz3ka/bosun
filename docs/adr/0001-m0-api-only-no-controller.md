@@ -1,6 +1,6 @@
 # ADR-0001: M0 ships the API with no controller, and therefore no deployment config
 
-- **Status:** Accepted
+- **Status:** Accepted · Superseded in part by [ADR-0006](0006-out-of-cluster-run-target-no-rbac-markers.md) (the M1 clause in Consequences)
 - **Date:** 2026-07-28
 - **Deciders:** Bogdan Dzekic
 

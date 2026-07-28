@@ -1,7 +1,7 @@
-// Command manager runs the Bosun controller manager. At M0 it registers the
-// ManagedApp scheme and serves metrics and health probes; the reconcile loop
-// arrives in M1, so a running manager proves only that it reached the API
-// server and synced its cache — which is exactly what /readyz reports.
+// Command manager runs the Bosun controller manager: it registers the
+// ManagedApp scheme, starts the reconciler that turns a ManagedApp into a
+// Deployment and a Service, and serves metrics and health probes. /readyz
+// reports that it reached the API server and synced its cache.
 package main
 
 import (
@@ -17,11 +17,15 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	platformv1alpha1 "github.com/dz3ka/bosun/api/v1alpha1"
+	"github.com/dz3ka/bosun/internal/controller"
 )
 
-// Both endpoints bind to loopback: that, not an authn/authz filter, is M0's
-// access control. Nothing off-host can reach them, and filtering would require
-// the ServiceAccount and RBAC that an operator with no reconciler does not ship.
+// Both endpoints bind to loopback: that, not an authn/authz filter, is M1's
+// access control. The manager runs out-of-cluster under a developer's own
+// kubeconfig, so nothing off-host can reach them, and a filter would need the
+// ServiceAccount and RBAC an operator with no in-cluster identity does not have.
+// They are constants rather than flags for the same reason: nothing yet runs
+// this in a pod, where the bind address has to be reachable by the kubelet.
 const (
 	metricsAddr = "127.0.0.1:8080"
 	probeAddr   = "127.0.0.1:8081"
@@ -48,6 +52,17 @@ func main() {
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to build manager")
+		os.Exit(1)
+	}
+
+	// The event recorder is built from the manager so events carry a source
+	// component and are batched through its shared broadcaster.
+	reconciler := &controller.ManagedAppReconciler{
+		Client:   mgr.GetClient(),
+		Recorder: mgr.GetEventRecorderFor("managedapp-controller"),
+	}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to set up the ManagedApp controller")
 		os.Exit(1)
 	}
 

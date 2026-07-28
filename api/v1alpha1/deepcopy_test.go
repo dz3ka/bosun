@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -11,8 +12,9 @@ import (
 // API distinguish "unset, apply the default" from an explicit zero.
 func int32Ptr(n int32) *int32 { return &n }
 
-// sampleApp returns a ManagedApp whose every deep field (pointer, map) is
-// populated, so a shallow copy of any of them is observable.
+// sampleApp returns a ManagedApp whose every deep field (pointer, map, slice) is
+// populated, so a shallow copy of any of them is observable. LastTransitionTime
+// is a fixed date rather than time.Now() so two calls always compare equal.
 func sampleApp() ManagedApp {
 	return ManagedApp{
 		ObjectMeta: metav1.ObjectMeta{
@@ -23,6 +25,17 @@ func sampleApp() ManagedApp {
 		Spec: ManagedAppSpec{
 			Image:    "nginx:1.27",
 			Replicas: int32Ptr(3),
+		},
+		Status: ManagedAppStatus{
+			ObservedGeneration: 1,
+			Conditions: []metav1.Condition{{
+				Type:               ConditionReady,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: 1,
+				LastTransitionTime: metav1.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
+				Reason:             "Available",
+				Message:            "3/3 replicas available",
+			}},
 		},
 	}
 }
@@ -39,6 +52,21 @@ func TestManagedAppDeepCopyIsIndependentOfSource(t *testing.T) {
 		{
 			name:   "labels map",
 			mutate: func(app *ManagedApp) { app.Labels["tier"] = "cache" },
+		},
+		{
+			// Two mutations because a slice leaks two ways. Rewriting an element is
+			// what a shared backing array carries back into the source today; the
+			// append guards the day a ManagedApp arrives with spare capacity in its
+			// Conditions, where a copied header alone would let the write land in
+			// the source's unused tail.
+			name: "conditions slice",
+			mutate: func(app *ManagedApp) {
+				app.Status.Conditions[0].Message = "0/3 replicas available"
+				app.Status.Conditions = append(app.Status.Conditions, metav1.Condition{
+					Type:   ConditionProgressing,
+					Status: metav1.ConditionTrue,
+				})
+			},
 		},
 	}
 	for _, tc := range tests {
@@ -60,6 +88,13 @@ func TestManagedAppDeepCopyIsIndependentOfSource(t *testing.T) {
 			}
 			if source.Spec.Replicas == copied.Spec.Replicas {
 				t.Error("source and copy share the Replicas pointer, want distinct allocations")
+			}
+			if len(source.Status.Conditions) != len(pristine.Status.Conditions) {
+				t.Fatalf("source condition count = %d, want %d",
+					len(source.Status.Conditions), len(pristine.Status.Conditions))
+			}
+			if got := source.Status.Conditions[0].Message; got != pristine.Status.Conditions[0].Message {
+				t.Errorf("source condition Message = %q, want %q", got, pristine.Status.Conditions[0].Message)
 			}
 		})
 	}

@@ -12,46 +12,77 @@ observable reality. Written in Go.*
 
 ## Status
 
-**M0 (API + scaffold) complete — there is no controller yet.** What ships is the
-`ManagedApp` API and the machinery around it: the Go types with kubebuilder
-validation markers, generated `DeepCopy` methods, scheme registration, the
-generated CRD manifest, a sample custom resource, and a `cmd/main.go` that starts
-a controller-runtime manager with **zero reconcilers registered**. Running the
-manager therefore proves exactly one thing — that it reached the API server and
-synced its cache, which is what `/readyz` reports — and nothing more. Nothing
-watches `ManagedApp` objects and nothing is created in response to one.
+**M1 (controller + status) complete — a `ManagedApp` now runs something.**
+Applying one produces a Deployment and a Service the operator owns, and the CR
+reports back what became of them: `observedGeneration` plus `Ready` and
+`Progressing` conditions on the status subresource (PRD F4), with Events on the
+transitions worth reading in `kubectl describe` — `Created` per owned object,
+`Available` whenever it reaches its desired replicas, `ReconcileFailed` when a
+write does not land. The `Port` spec field arrived with them, since a
+Service has to publish something.
 
-That line is drawn on purpose rather than papered over with an empty `Reconcile`
-that returns `ctrl.Result{}` ([ADR-0001](docs/adr/0001-m0-api-only-no-controller.md)).
-The consequence is visible in the tree: there is no `Dockerfile`, no RBAC, and no
-manager deployment config, because an operator with no controller needs no
-ServiceAccount and no in-cluster identity.
+What "owns" means here is narrower than it sounds, and deliberately so. Bosun
+asserts the fields it sets — the two `app.kubernetes.io` labels on each owned
+object, `spec.replicas`, the selector and pod-template labels, the single
+container's name, image and ports, and the Service's port, targetPort and
+protocol — and puts those back whenever they drift. Fields it does not set are
+left as it found them: a `command`, an `env` entry or a resource limit added to
+the owned Deployment by hand survives every reconcile. Reverting those needs
+per-field ownership, which is what server-side apply gives you and what M2 is
+for; a hand-maintained list of fields to blank would be the wrong mechanism and
+would be deleted again next milestone.
 
-The API is desired state only. `ManagedAppStatus` — `observedGeneration` plus
-`Ready`/`Progressing`/`Degraded` conditions on a status subresource (PRD F4) —
-arrives with the reconciler in M1, as does the `Port` spec field.
+The loop is level-triggered rather than polled: `Owns()` watches the Deployment
+and the Service and maps their events back to the owner, which is the signal a
+`RequeueAfter` would otherwise be guessing at, so the controller never asks for a
+timed requeue. Nor does it take a finalizer — owner references let the API
+server's garbage collector remove the owned objects, and a deletion hook that
+duplicates the platform's own cleanup is a hook that can only fail.
 
-Behaviour is covered by stdlib `testing` against a real API server via `envtest`
-([ADR-0002](docs/adr/0002-stdlib-testing-no-ginkgo.md)): defaulting, round-trip
-fidelity, and schema rejection are asserted the way a client would see them, not
-against Go structs.
+`Degraded`, listed in PRD F4 alongside `Ready` and `Progressing`, did not ship.
+It is a statement about the *workload* — the rollout is not merely slow, it is
+stuck — and M1 has no signal that tells those two apart: distinguishing them
+needs the Deployment's own `ProgressDeadlineExceeded` condition, which nothing
+here reads yet. That is the named trigger for adding `Degraded`; until it is
+wired through, the condition could only be raised on guesswork or on facts
+`Ready=False` already carries.
 
-See [`docs/adr/`](docs/adr/) for the decisions behind M0.
+What is still absent is unchanged from M0 and still deliberate: no `Dockerfile`,
+no RBAC, no manager deployment config
+([ADR-0001](docs/adr/0001-m0-api-only-no-controller.md)). The manager's run
+target is out-of-cluster, under the developer's own kubeconfig, so there is no
+in-cluster identity for a `Role` to grant. Server-side apply, finalizers and
+ordered teardown are M2's scope, not omissions.
+
+Behaviour is covered by stdlib `testing`
+([ADR-0002](docs/adr/0002-stdlib-testing-no-ginkgo.md)). The parts with no
+control plane in them — what the owned objects should look like, what the
+conditions should say — are tested as the pure functions they are; everything
+else runs against a real API server via `envtest`, because defaulting, owner
+references, the status subresource and resourceVersion churn are API-server
+behaviour and asserting them against Go structs would prove nothing. envtest
+starts etcd and kube-apiserver and nothing else, so no Deployment ever becomes
+available on its own; the one test that needs an available one writes that
+status itself.
+
+See [`docs/adr/`](docs/adr/) for the decisions this tree rests on.
 
 ## Architecture at a glance
 
 One Go module, kubebuilder layout, group `platform.bosun.dev/v1alpha1`. The
-`ManagedApp` spec is deliberately two fields at M0 — `image` (required,
-non-empty) and `replicas` (defaulted to `1`, explicit `0` preserved) — because a
-field with no reconciler to honour it is a promise the operator does not keep.
+`ManagedApp` spec is deliberately three fields — `image` (required, non-empty),
+`replicas` (defaulted to `1`, explicit `0` preserved) and `port` (defaulted to
+`8080`, bounded to the TCP range) — and each one is there because the reconciler
+reads it. A field the operator would only store is a promise it does not keep,
+so the spec grows a field at the milestone that honours it, not before.
 
 | Path | Status | Purpose |
 |------|--------|---------|
 | `api/v1alpha1/` | present | `ManagedApp` types, validation markers, scheme registration, generated deepcopy |
-| `cmd/` | present | manager binary: logging, scheme, metrics and health probes |
+| `cmd/` | present | manager binary: logging, scheme, controller registration, metrics and health probes |
 | `config/crd/` | present | generated CRD manifest + kustomize overlay applied by `make dev-install` |
 | `config/samples/` | present | one `ManagedApp` that exercises server-side defaulting |
-| `internal/controller/` | *planned (M1)* | `ManagedApp` reconciler: Deployment/Service, conditions |
+| `internal/controller/` | present | `ManagedApp` reconciler: owned Deployment/Service, Ready/Progressing conditions, events |
 | `internal/builders/` | *planned (M2)* | owned-object construction for server-side apply |
 | `cmd/bosunctl/` | *planned (M6+)* | operator CLI: scaffold, render/dry-run, stack status |
 
@@ -94,23 +125,42 @@ curl -s localhost:8080/metrics | grep controller_runtime_
 # 6. Create a ManagedApp and read back what the API server stored.
 kubectl apply -f config/samples/platform_v1alpha1_managedapp.yaml
 kubectl get managedapp managedapp-sample -o yaml
+
+# 7. The reconciler's half: a Deployment and a Service named after the CR,
+#    and Ready flipping to True once the rollout lands.
+kubectl get deploy,svc managedapp-sample
+kubectl get managedapp managedapp-sample        # -> READY True
+
+# 8. The narration, where a human would look for it.
+kubectl describe managedapp managedapp-sample   # conditions + Created/Available events
+
+# 9. Level-triggered, not one-shot: delete an owned object and it is rebuilt.
+kubectl delete deploy managedapp-sample
+kubectl get deploy managedapp-sample            # recreated by the next reconcile
 ```
 
-Step 6 is where M0's scope becomes concrete: the object is accepted, `replicas`
-comes back defaulted to `1` even though the sample omits it — and then nothing
-happens, because there is no reconciler. An empty `image` or a negative
-`replicas` is rejected by the API server, not by the operator.
+Step 6 is where the API's own behaviour is visible: the object is accepted and
+`replicas` comes back defaulted to `1` even though the sample omits it. An empty
+`image`, a negative `replicas` or a port outside 1-65535 is rejected by the API
+server, not by the operator. Steps 7-9 are the operator's half — the Deployment
+and Service carry an owner reference back to the CR, which is also why deleting
+the `ManagedApp` takes them with it, with no finalizer involved.
 
 ```bash
-# 7. Tear the cluster down.
+# 10. Tear the cluster down.
 make dev-down
 ```
 
-Both endpoints bind to `127.0.0.1`, which is M0's access control: nothing off-host
-can reach them, and filtering would need the RBAC an operator with no reconciler
-does not ship. `--metrics-bind-address` and `--health-probe-bind-address` flags —
-required before this ever runs in-cluster, where kubelet probes the pod IP —
-land in M1, along with `--log-level`.
+Both endpoints bind to `127.0.0.1`, which is the access control: nothing off-host
+can reach them, and an authn/authz filter would need RBAC that an operator with
+no in-cluster identity has none of — the manager runs out-of-cluster, under the
+kubeconfig of whoever typed `make dev-run`. The addresses stay compile-time
+constants for the same reason. `--metrics-bind-address`,
+`--health-probe-bind-address` and `--log-level` land in **M2+**, when the manager
+first runs in a pod: that is the point where a kubelet has to probe a pod IP that
+loopback cannot serve, and a flag nothing yet needs is wiring that only reads as
+live. M1's run target being out-of-cluster is a deliberate choice, not a gap the
+flags would close.
 
 The rest of the loop:
 
@@ -141,6 +191,8 @@ config/
   crd/bases/    generated CRD manifest
   crd/          kustomize overlay applied by `make dev-install`
   samples/      example ManagedApp custom resource
+internal/
+  controller/   ManagedApp reconciler, owned-object builders, condition derivation
 docs/
   adr/          architecture decision records
 .github/
@@ -149,8 +201,8 @@ docs/
 
 `cmd/main.go` sits at the path the kubebuilder layout enforces rather than in a
 per-binary `cmd/<name>/` directory as the sibling repos use: `kubebuilder create
-api` in M1 writes into that layout, and a scaffolder that fights the tree is a
-worse trade than one uncommon path.
+api` writes into that layout, and a scaffolder that fights the tree is a worse
+trade than one uncommon path.
 
 ## Roadmap
 
@@ -159,7 +211,7 @@ Milestone titles from PRD §8. Each milestone is one `/ship` cycle.
 | Milestone | Scope |
 |-----------|-------|
 | **M0** ✅ | `ManagedApp` API, kind dev env, CI with envtest, first ADRs |
-| **M1** | `ManagedApp` controller (Deployment/Service) with status conditions |
+| **M1** ✅ | `ManagedApp` controller (Deployment/Service) with status conditions |
 | **M2** | Server-side apply, owner refs, finalizers, ordered teardown |
 | **M3** | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
 | **M4** | GitOps (ArgoCD app-of-apps) + secrets (External Secrets Operator) |

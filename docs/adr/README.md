@@ -39,7 +39,13 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 
 | ADR | Title | Status |
 |-----|-------|--------|
-| [0001](0001-m0-api-only-no-controller.md) | M0 ships the API with no controller, and therefore no deployment config | Accepted |
+| [0001](0001-m0-api-only-no-controller.md) | M0 ships the API with no controller, and therefore no deployment config | Accepted · superseded in part by 0006 |
 | [0002](0002-stdlib-testing-no-ginkgo.md) | Tests are stdlib `testing`; the Ginkgo/Gomega scaffold is deleted | Accepted |
 | [0003](0003-go-tool-directives-for-tooling.md) | Developer tooling via go.mod `tool` directives, with one named exception | Accepted |
 | [0004](0004-slog-bridged-into-logr.md) | Logging is `log/slog` bridged into logr, not zap | Accepted |
+| [0005](0005-internal-controller-package-layout.md) | The reconciler lives in `internal/controller/`, not the PRD's `controllers/` | Accepted |
+| [0006](0006-out-of-cluster-run-target-no-rbac-markers.md) | M1 runs out-of-cluster, so there is no RBAC and no deployment config | Accepted |
+| [0007](0007-per-package-envtest-testmain.md) | Each envtest package owns its own control plane, with no shared testenv | Accepted |
+| [0008](0008-conditions-derived-from-rollout-state.md) | `Ready` and `Progressing` are derived from rollout state, not object existence | Accepted |
+| [0009](0009-createorupdate-now-server-side-apply-in-m2.md) | Owned objects use `CreateOrUpdate`; server-side apply waits for M2 | Accepted |
+| [0010](0010-no-degraded-condition-in-m1.md) | No `Degraded` condition in M1, deferred behind a named trigger | Accepted |
