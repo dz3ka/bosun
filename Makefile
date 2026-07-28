@@ -15,6 +15,14 @@ KIND_CLUSTER        ?= bosun-dev
 KIND_EXPERIMENTAL_PROVIDER ?= podman
 export KIND_EXPERIMENTAL_PROVIDER
 
+# `go install` puts kind in GOPATH/bin and kubectl commonly lands in ~/.local/bin,
+# but neither is on the PATH a non-interactive shell inherits — so dev-* fails with
+# "kind: command not found" for anything that isn't a login shell (make invoked from
+# an editor, CI, a coding agent). Append rather than prepend: a binary a developer
+# deliberately put earlier on PATH still wins. `:=` so the reference to $(PATH) is
+# expanded once here instead of recursing.
+export PATH := $(PATH):$(shell go env GOPATH)/bin:$(HOME)/.local/bin
+
 .PHONY: all build generate manifests test vet lint tidy dev-up dev-install dev-run dev-down clean
 
 all: build
