@@ -53,3 +53,4 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0012](0012-design-flaws-route-back-through-design.md) | A design-traced review finding goes back through design, never a hand-authored fix | Accepted |
 | [0013](0013-server-side-apply-with-an-exclusive-service-port-claim.md) | Owned objects are server-side applied, with an exclusive Service port claim | Accepted · supersedes 0009 |
 | [0014](0014-status-stays-a-status-update-not-an-apply.md) | `ManagedApp.status` stays a `Status().Update`, not an apply | Accepted |
+| [0015](0015-deferred-map-refresh-warns-in-the-artifact.md) | A deliberately deferred map refresh warns in the map itself, not in every brief | Accepted |
