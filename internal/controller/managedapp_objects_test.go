@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
 
 	platformv1alpha1 "github.com/dz3ka/bosun/api/v1alpha1"
 )
@@ -336,7 +339,177 @@ func TestDesiredPort(t *testing.T) {
 	}
 }
 
-func TestSetDeploymentSpecReplicas(t *testing.T) {
+// The Deployment selector is immutable after creation and the Service has to
+// select the same pods, so all four label sets must come out identical. The
+// golden-document tests pin the literal values; this one pins that they agree.
+func TestSelectorLabelsAreSharedByEveryOwnedObject(t *testing.T) {
+	app := sampleAppWithUID()
+	want := map[string]string{
+		"app.kubernetes.io/name":       app.Name,
+		"app.kubernetes.io/managed-by": "bosun",
+	}
+
+	if got := selectorLabels(app); !reflect.DeepEqual(got, want) {
+		t.Fatalf("selectorLabels() = %v, want %v", got, want)
+	}
+
+	dep := desiredDeployment(app)
+	if dep.Spec == nil || dep.Spec.Selector == nil || dep.Spec.Template == nil {
+		t.Fatalf("the applied Deployment claims no selector or no pod template, want both labelled %v", want)
+	}
+	if got := dep.Spec.Selector.MatchLabels; !reflect.DeepEqual(got, want) {
+		t.Errorf("deployment selector = %v, want %v", got, want)
+	}
+	if got := dep.Spec.Template.Labels; !reflect.DeepEqual(got, want) {
+		t.Errorf("pod template labels = %v, want %v", got, want)
+	}
+
+	svc := desiredService(app)
+	if svc.Spec == nil {
+		t.Fatalf("the applied Service claims no spec, want a selector of %v", want)
+	}
+	if got := svc.Spec.Selector; !reflect.DeepEqual(got, want) {
+		t.Errorf("service selector = %v, want %v", got, want)
+	}
+}
+
+// sampleAppUID is the value an owner reference is actually resolved by: the
+// garbage collector matches on UID, not on name, so a wrong or empty one leaves
+// the owned objects unreapable. sampleApp leaves UID unset because the M1
+// setters never read it; the apply builders do.
+const sampleAppUID = "e0a6b0f2-4a2c-4d61-9a0e-6b1f9c2d3e4f"
+
+func sampleAppWithUID() *platformv1alpha1.ManagedApp {
+	app := sampleApp()
+	app.UID = sampleAppUID
+
+	return app
+}
+
+// checkAppliedFields compares the marshalled apply configuration against want as
+// two whole documents. Whole, not a subset, on purpose: under server-side apply
+// every field present in the request is a field bosun claims and the API server
+// records in managedFields, so an accidentally added field — an empty struct, a
+// zero value a builder call dragged in — is a silent ownership land-grab over a
+// field a human, a mesh injector or a defaulter was meant to keep. The omissions
+// are the contract as much as the values are, and only an equality check on the
+// full document can fail on them.
+//
+// Both sides are compared as decoded JSON rather than as strings so that want
+// can be written readably; key order and whitespace are not part of the claim.
+func checkAppliedFields(t *testing.T, applyConfiguration any, want string) {
+	t.Helper()
+
+	got, err := json.Marshal(applyConfiguration)
+	if err != nil {
+		t.Fatalf("marshalling the apply configuration failed: %v", err)
+	}
+
+	var gotDocument, wantDocument any
+	if err := json.Unmarshal(got, &gotDocument); err != nil {
+		t.Fatalf("re-decoding the marshalled apply configuration failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(want), &wantDocument); err != nil {
+		t.Fatalf("decoding the want document failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(gotDocument, wantDocument) {
+		t.Errorf("applied fields =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestDesiredDeploymentClaimsExactlyItsOwnFields(t *testing.T) {
+	want := `{
+		"kind": "Deployment",
+		"apiVersion": "apps/v1",
+		"metadata": {
+			"name": "checkout",
+			"namespace": "default",
+			"labels": {
+				"app.kubernetes.io/name": "checkout",
+				"app.kubernetes.io/managed-by": "bosun"
+			},
+			"ownerReferences": [{
+				"apiVersion": "platform.bosun.dev/v1alpha1",
+				"kind": "ManagedApp",
+				"name": "checkout",
+				"uid": "` + sampleAppUID + `",
+				"controller": true,
+				"blockOwnerDeletion": true
+			}]
+		},
+		"spec": {
+			"replicas": 3,
+			"selector": {
+				"matchLabels": {
+					"app.kubernetes.io/name": "checkout",
+					"app.kubernetes.io/managed-by": "bosun"
+				}
+			},
+			"template": {
+				"metadata": {
+					"labels": {
+						"app.kubernetes.io/name": "checkout",
+						"app.kubernetes.io/managed-by": "bosun"
+					}
+				},
+				"spec": {
+					"containers": [{
+						"name": "app",
+						"image": "nginx:1.27",
+						"ports": [{
+							"containerPort": 9090,
+							"protocol": "TCP"
+						}]
+					}]
+				}
+			}
+		}
+	}`
+
+	checkAppliedFields(t, desiredDeployment(sampleAppWithUID()), want)
+}
+
+func TestDesiredServiceClaimsExactlyItsOwnFields(t *testing.T) {
+	// No spec.type and no clusterIP: unclaimed means the API server assigns them
+	// and keeps them, which is the whole reason the M1 setter had to tiptoe around
+	// ClusterIP by hand.
+	want := `{
+		"kind": "Service",
+		"apiVersion": "v1",
+		"metadata": {
+			"name": "checkout",
+			"namespace": "default",
+			"labels": {
+				"app.kubernetes.io/name": "checkout",
+				"app.kubernetes.io/managed-by": "bosun"
+			},
+			"ownerReferences": [{
+				"apiVersion": "platform.bosun.dev/v1alpha1",
+				"kind": "ManagedApp",
+				"name": "checkout",
+				"uid": "` + sampleAppUID + `",
+				"controller": true,
+				"blockOwnerDeletion": true
+			}]
+		},
+		"spec": {
+			"selector": {
+				"app.kubernetes.io/name": "checkout",
+				"app.kubernetes.io/managed-by": "bosun"
+			},
+			"ports": [{
+				"port": 9090,
+				"targetPort": 9090,
+				"protocol": "TCP"
+			}]
+		}
+	}`
+
+	checkAppliedFields(t, desiredService(sampleAppWithUID()), want)
+}
+
+func TestDesiredDeploymentReplicas(t *testing.T) {
 	tests := []struct {
 		name     string
 		replicas *int32
@@ -349,326 +522,321 @@ func TestSetDeploymentSpecReplicas(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			app := sampleApp()
+			app := sampleAppWithUID()
 			app.Spec.Replicas = tc.replicas
-			dep := &appsv1.Deployment{}
 
-			setDeploymentSpec(app, dep)
+			got := desiredDeployment(app)
 
-			if dep.Spec.Replicas == nil {
-				t.Fatalf("dep.Spec.Replicas = nil, want %d", tc.want)
+			if got.Spec == nil || got.Spec.Replicas == nil {
+				t.Fatalf("spec.replicas is unset, want %d claimed explicitly", tc.want)
 			}
-			if *dep.Spec.Replicas != tc.want {
-				t.Errorf("dep.Spec.Replicas = %d, want %d", *dep.Spec.Replicas, tc.want)
+			if *got.Spec.Replicas != tc.want {
+				t.Errorf("spec.replicas = %d, want %d", *got.Spec.Replicas, tc.want)
 			}
 		})
 	}
 }
 
-func TestSetDeploymentSpecPodTemplate(t *testing.T) {
-	app := sampleApp()
-	dep := &appsv1.Deployment{}
+// The container port, the Service port and the Service targetPort are one
+// number wearing three hats: a Service whose targetPort misses the container's
+// port publishes an endpoint that refuses connections, and nothing in the
+// cluster reports it as an error.
+func TestDesiredObjectsAgreeOnThePort(t *testing.T) {
+	tests := []struct {
+		name string
+		port *int32
+		want int32
+	}{
+		{name: "unset falls back to the CRD default", port: nil, want: 8080},
+		{name: "explicit port is used as given", port: int32Ptr(3000), want: 3000},
+	}
 
-	setDeploymentSpec(app, dep)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := sampleAppWithUID()
+			app.Spec.Port = tc.port
 
-	if len(dep.Spec.Template.Spec.Containers) != 1 {
-		t.Fatalf("container count = %d, want 1", len(dep.Spec.Template.Spec.Containers))
-	}
-	container := dep.Spec.Template.Spec.Containers[0]
-	// Not the CR name: container names must be DNS-1123 labels, and a CR name
-	// may legally contain dots.
-	if container.Name != "app" {
-		t.Errorf("container name = %q, want %q", container.Name, "app")
-	}
-	if container.Image != app.Spec.Image {
-		t.Errorf("container image = %q, want %q", container.Image, app.Spec.Image)
-	}
-	if len(container.Ports) != 1 {
-		t.Fatalf("container port count = %d, want 1", len(container.Ports))
-	}
-	if got := container.Ports[0].ContainerPort; got != desiredPort(app) {
-		t.Errorf("containerPort = %d, want %d", got, desiredPort(app))
+			dep, err := deploymentFromApplyResult(desiredDeployment(app))
+			if err != nil {
+				t.Fatalf("deploymentFromApplyResult() failed: %v", err)
+			}
+			if len(dep.Spec.Template.Spec.Containers) != 1 {
+				t.Fatalf("container count = %d, want 1", len(dep.Spec.Template.Spec.Containers))
+			}
+			container := dep.Spec.Template.Spec.Containers[0]
+			if len(container.Ports) != 1 {
+				t.Fatalf("container port count = %d, want 1", len(container.Ports))
+			}
+			if got := container.Ports[0].ContainerPort; got != tc.want {
+				t.Errorf("containerPort = %d, want %d", got, tc.want)
+			}
+
+			svc := desiredService(app)
+			if svc.Spec == nil || len(svc.Spec.Ports) != 1 {
+				t.Fatalf("service port count = %d, want 1", len(svc.Spec.Ports))
+			}
+			port := svc.Spec.Ports[0]
+			if port.Port == nil || *port.Port != tc.want {
+				t.Errorf("service port = %v, want %d", port.Port, tc.want)
+			}
+			if port.TargetPort == nil || *port.TargetPort != intstr.FromInt32(tc.want) {
+				t.Errorf("service targetPort = %v, want %d", port.TargetPort, tc.want)
+			}
+		})
 	}
 }
 
-// The Deployment counterpart of the ClusterIP guard: on an update, dep is the
-// live object, and the fields the API server defaulted onto the container must
-// survive — blanking them would make CreateOrUpdate write on every reconcile.
-func TestSetDeploymentSpecPreservesServerDefaultedFields(t *testing.T) {
-	app := sampleApp()
-	dep := liveDeployment()
+// Parity with what controllerutil.SetControllerReference wrote in M1, field for
+// field: controller=true is what makes the Deployment's Owns() watch map back to
+// this ManagedApp, and blockOwnerDeletion=true is what stops the CR disappearing
+// before its Deployment and Service have been reaped.
+func TestOwnerReferenceIdentifiesTheManagedAppAsController(t *testing.T) {
+	app := sampleAppWithUID()
 
-	setDeploymentSpec(app, dep)
+	got := ownerReference(app)
 
-	if len(dep.Spec.Template.Spec.Containers) != 1 {
-		t.Fatalf("container count = %d, want 1", len(dep.Spec.Template.Spec.Containers))
+	if got.APIVersion == nil || *got.APIVersion != "platform.bosun.dev/v1alpha1" {
+		t.Errorf("apiVersion = %v, want %q", got.APIVersion, "platform.bosun.dev/v1alpha1")
 	}
-	container := dep.Spec.Template.Spec.Containers[0]
-	if container.ImagePullPolicy != corev1.PullIfNotPresent {
-		t.Errorf("imagePullPolicy = %q, want %q", container.ImagePullPolicy, corev1.PullIfNotPresent)
+	if got.Kind == nil || *got.Kind != "ManagedApp" {
+		t.Errorf("kind = %v, want %q", got.Kind, "ManagedApp")
 	}
-	if container.TerminationMessagePath != corev1.TerminationMessagePathDefault {
-		t.Errorf("terminationMessagePath = %q, want %q",
-			container.TerminationMessagePath, corev1.TerminationMessagePathDefault)
+	if got.Name == nil || *got.Name != app.Name {
+		t.Errorf("name = %v, want %q", got.Name, app.Name)
 	}
-	if dep.Spec.Template.Spec.RestartPolicy != corev1.RestartPolicyAlways {
-		t.Errorf("restartPolicy = %q, want %q", dep.Spec.Template.Spec.RestartPolicy, corev1.RestartPolicyAlways)
+	if got.UID == nil || *got.UID != app.UID {
+		t.Errorf("uid = %v, want %q", got.UID, app.UID)
 	}
-	// …while the fields bosun owns are brought up to date.
-	if container.Image != app.Spec.Image {
-		t.Errorf("container image = %q, want %q", container.Image, app.Spec.Image)
+	if got.Controller == nil || !*got.Controller {
+		t.Errorf("controller = %v, want true", got.Controller)
 	}
-	if got := container.Ports[0].ContainerPort; got != desiredPort(app) {
-		t.Errorf("containerPort = %d, want %d", got, desiredPort(app))
+	if got.BlockOwnerDeletion == nil || !*got.BlockOwnerDeletion {
+		t.Errorf("blockOwnerDeletion = %v, want true", got.BlockOwnerDeletion)
 	}
 }
 
-func TestSetServiceSpecPort(t *testing.T) {
-	app := sampleApp()
-	svc := &corev1.Service{}
+// typedClient.Apply unmarshals the API server's whole response — status
+// included — back into the apply configuration it was handed, and
+// deriveConditions reads that response off a real *appsv1.Deployment. The
+// fields asserted below are exactly the ones it reads.
+func TestDeploymentFromApplyResultCarriesTheServerResponse(t *testing.T) {
+	app := sampleAppWithUID()
 
-	setServiceSpec(app, svc)
+	// What the API server adds on the way back: a generation on metadata and a
+	// whole status, neither of which bosun ever sends.
+	applied := desiredDeployment(app).
+		WithGeneration(4).
+		WithStatus(appsv1ac.DeploymentStatus().
+			WithObservedGeneration(3).
+			WithReplicas(4).
+			WithUpdatedReplicas(1).
+			WithAvailableReplicas(2))
 
-	if len(svc.Spec.Ports) != 1 {
-		t.Fatalf("service port count = %d, want 1", len(svc.Spec.Ports))
-	}
-	port := svc.Spec.Ports[0]
-	if port.Port != desiredPort(app) {
-		t.Errorf("service port = %d, want %d", port.Port, desiredPort(app))
-	}
-	if port.TargetPort != intstr.FromInt32(desiredPort(app)) {
-		t.Errorf("service targetPort = %v, want %v", port.TargetPort, intstr.FromInt32(desiredPort(app)))
-	}
-	// Left unset on purpose: the API server defaults it to ClusterIP, and
-	// spelling it out here would be a field bosun then has to keep in sync.
-	if svc.Spec.Type != "" {
-		t.Errorf("service type = %q, want it left to the API server", svc.Spec.Type)
-	}
-}
-
-// The regression guard for the failure mode that motivated a field-by-field
-// setter: assigning a whole corev1.ServiceSpec wipes ClusterIP, and the API
-// server then rejects the update as a change to an immutable field — on every
-// single reconcile, forever.
-func TestSetServiceSpecPreservesServerAssignedFields(t *testing.T) {
-	const clusterIP = "10.96.0.42"
-
-	app := sampleApp()
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "default"},
-		Spec: corev1.ServiceSpec{
-			ClusterIP:  clusterIP,
-			ClusterIPs: []string{clusterIP},
-			Type:       corev1.ServiceTypeClusterIP,
-			Ports: []corev1.ServicePort{{
-				Port:       80,
-				TargetPort: intstr.FromInt32(80),
-				Protocol:   corev1.ProtocolTCP,
-			}},
-		},
+	got, err := deploymentFromApplyResult(applied)
+	if err != nil {
+		t.Fatalf("deploymentFromApplyResult() failed: %v", err)
 	}
 
-	setServiceSpec(app, svc)
-
-	if svc.Spec.ClusterIP != clusterIP {
-		t.Errorf("clusterIP = %q, want %q", svc.Spec.ClusterIP, clusterIP)
+	if got.Name != app.Name || got.Namespace != app.Namespace {
+		t.Errorf("object key = %s/%s, want %s/%s", got.Namespace, got.Name, app.Namespace, app.Name)
 	}
-	if !reflect.DeepEqual(svc.Spec.ClusterIPs, []string{clusterIP}) {
-		t.Errorf("clusterIPs = %v, want %v", svc.Spec.ClusterIPs, []string{clusterIP})
+	if got.Generation != 4 {
+		t.Errorf("metadata.generation = %d, want 4", got.Generation)
 	}
-	if svc.Spec.Type != corev1.ServiceTypeClusterIP {
-		t.Errorf("type = %q, want %q", svc.Spec.Type, corev1.ServiceTypeClusterIP)
+	if got.Spec.Replicas == nil || *got.Spec.Replicas != 3 {
+		t.Errorf("spec.replicas = %v, want 3", got.Spec.Replicas)
 	}
-	if len(svc.Spec.Ports) != 1 {
-		t.Fatalf("service port count = %d, want 1", len(svc.Spec.Ports))
+	wantStatus := appsv1.DeploymentStatus{
+		ObservedGeneration: 3,
+		Replicas:           4,
+		UpdatedReplicas:    1,
+		AvailableReplicas:  2,
 	}
-	if got := svc.Spec.Ports[0].Port; got != desiredPort(app) {
-		t.Errorf("service port = %d, want %d", got, desiredPort(app))
+	if !reflect.DeepEqual(got.Status, wantStatus) {
+		t.Errorf("status = %+v, want %+v", got.Status, wantStatus)
 	}
 }
 
-// CreateOrUpdate diffs the object before and after the mutate function and
-// writes when they differ, so a setter that is not a fixed point issues an
-// Update on every reconcile.
-func TestSettersAreIdempotent(t *testing.T) {
-	t.Run("deployment", func(t *testing.T) {
-		tests := []struct {
-			name string
-			dep  *appsv1.Deployment
-		}{
-			{name: "created from empty", dep: &appsv1.Deployment{}},
-			{name: "applied to a live object", dep: liveDeployment()},
-		}
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				app := sampleApp()
-
-				setDeploymentSpec(app, tc.dep)
-				once := tc.dep.DeepCopy()
-				setDeploymentSpec(app, tc.dep)
-
-				if !reflect.DeepEqual(tc.dep, once) {
-					t.Errorf("second apply = %+v, want %+v", tc.dep.Spec, once.Spec)
-				}
-			})
-		}
-	})
-
-	t.Run("service", func(t *testing.T) {
-		tests := []struct {
-			name string
-			svc  *corev1.Service
-		}{
-			{name: "created from empty", svc: &corev1.Service{}},
-			{name: "applied to a live object", svc: liveService()},
-		}
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				app := sampleApp()
-
-				setServiceSpec(app, tc.svc)
-				once := tc.svc.DeepCopy()
-				setServiceSpec(app, tc.svc)
-
-				if !reflect.DeepEqual(tc.svc, once) {
-					t.Errorf("second apply = %+v, want %+v", tc.svc.Spec, once.Spec)
-				}
-			})
-		}
-	})
-}
-
-// liveDeployment approximates what the API server hands back for a ManagedApp
-// whose image and port have since changed: bosun's own fields at their previous
-// values, plus the ones the server defaults on top of them.
-func liveDeployment() *appsv1.Deployment {
-	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "default", Generation: 4},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: int32Ptr(3),
-			Selector: &metav1.LabelSelector{MatchLabels: selectorLabels(sampleApp())},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: selectorLabels(sampleApp())},
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyAlways,
-					DNSPolicy:     corev1.DNSClusterFirst,
-					Containers: []corev1.Container{{
-						Name:            "app",
-						Image:           "nginx:1.26",
-						ImagePullPolicy: corev1.PullIfNotPresent,
-						Ports: []corev1.ContainerPort{{
-							ContainerPort: 8080,
-							Protocol:      corev1.ProtocolTCP,
-						}},
-						TerminationMessagePath:   corev1.TerminationMessagePathDefault,
-						TerminationMessagePolicy: corev1.TerminationMessageReadFile,
-					}},
-				},
-			},
-		},
-	}
-}
-
-func liveService() *corev1.Service {
+// liveService builds a Service as the API server stores one, carrying whatever
+// port list the case under test needs. Only spec.ports and the fields the prune
+// must leave alone are populated: clusterIP is there precisely because it is the
+// field a patch that overreached would blank.
+func liveService(ports ...corev1.ServicePort) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "default"},
 		Spec: corev1.ServiceSpec{
-			ClusterIP:       "10.96.0.42",
-			ClusterIPs:      []string{"10.96.0.42"},
-			Type:            corev1.ServiceTypeClusterIP,
-			SessionAffinity: corev1.ServiceAffinityNone,
-			Selector:        selectorLabels(sampleApp()),
-			Ports: []corev1.ServicePort{{
-				Port:       80,
-				TargetPort: intstr.FromInt32(80),
-				Protocol:   corev1.ProtocolTCP,
-			}},
+			ClusterIP: "10.96.0.42",
+			Selector:  selectorLabels(sampleApp()),
+			Ports:     ports,
 		},
 	}
 }
 
-// The Deployment selector is immutable after creation and the Service has to
-// select the same pods, so all three label sets must come out identical.
-func TestSelectorLabelsAreSharedByEveryOwnedObject(t *testing.T) {
-	app := sampleApp()
-	want := map[string]string{
-		"app.kubernetes.io/name":       app.Name,
-		"app.kubernetes.io/managed-by": "bosun",
+// The prune exists to make bosun's claim on spec.ports exclusive, so it must
+// fire on exactly the drift server-side apply cannot undo — a port whose
+// list-map key (port, protocol) is not bosun's — and must stay quiet on drift
+// SSA corrects by itself. A prune that fired on every reconcile would issue a
+// second write per pass forever; one that never fired would let the two-port
+// Service that wedges validation come back.
+func TestServicePortsNeedPrune(t *testing.T) {
+	tests := []struct {
+		name  string
+		ports []corev1.ServicePort
+		want  bool
+	}{
+		{
+			name:  "exactly the port bosun publishes",
+			ports: []corev1.ServicePort{{Port: 9090, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9090)}},
+			want:  false,
+		},
+		{
+			// targetPort is not part of the list-map key, so bosun's own apply
+			// already owns it and corrects it in the same pass. Pruning here would
+			// mean an extra write on drift that needs none.
+			name:  "the right key with a drifted targetPort",
+			ports: []corev1.ServicePort{{Port: 9090, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(31000)}},
+			want:  false,
+		},
+		{
+			// The defect this whole mechanism exists for: `kubectl edit svc` moved
+			// the number, so bosun's key no longer exists and its next apply adds
+			// its port back alongside the edited one.
+			name:  "a port number nobody else can be talked out of",
+			ports: []corev1.ServicePort{{Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9090)}},
+			want:  true,
+		},
+		{
+			name:  "the right number under the wrong protocol",
+			ports: []corev1.ServicePort{{Port: 9090, Protocol: corev1.ProtocolUDP, TargetPort: intstr.FromInt32(9090)}},
+			want:  true,
+		},
+		{
+			name: "bosun's port plus a foreign one",
+			ports: []corev1.ServicePort{
+				{Name: "http", Port: 9090, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9090)},
+				{Name: "metrics", Port: 9100, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9100)},
+			},
+			want: true,
+		},
+		{
+			name:  "an empty port list",
+			ports: []corev1.ServicePort{},
+			want:  true,
+		},
+		{
+			name:  "no port list at all",
+			ports: nil,
+			want:  true,
+		},
 	}
 
-	if got := selectorLabels(app); !reflect.DeepEqual(got, want) {
-		t.Fatalf("selectorLabels() = %v, want %v", got, want)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := sampleApp()
 
-	dep := &appsv1.Deployment{}
-	setDeploymentSpec(app, dep)
-	svc := &corev1.Service{}
-	setServiceSpec(app, svc)
-
-	if dep.Spec.Selector == nil {
-		t.Fatalf("dep.Spec.Selector = nil, want %v", want)
-	}
-	if got := dep.Spec.Selector.MatchLabels; !reflect.DeepEqual(got, want) {
-		t.Errorf("deployment selector = %v, want %v", got, want)
-	}
-	if got := dep.Spec.Template.Labels; !reflect.DeepEqual(got, want) {
-		t.Errorf("pod template labels = %v, want %v", got, want)
-	}
-	if got := svc.Spec.Selector; !reflect.DeepEqual(got, want) {
-		t.Errorf("service selector = %v, want %v", got, want)
+			if got := servicePortsNeedPrune(liveService(tc.ports...), app); got != tc.want {
+				t.Errorf("servicePortsNeedPrune() = %v, want %v for live ports %+v", got, tc.want, tc.ports)
+			}
+		})
 	}
 }
 
-// The selector labels also have to be on the owned objects' *own* metadata, or
-// `kubectl get deploy,svc -l app.kubernetes.io/managed-by=bosun` returns nothing
-// and the operator's fleet is unenumerable: a label selector matches
-// metadata.labels, not spec.selector.
-func TestSettersLabelTheOwnedObjectsThemselves(t *testing.T) {
-	app := sampleApp()
-	want := selectorLabels(app)
+// The port the prune writes and the port the apply writes are the same number in
+// two requests, so they are pinned to the same source: a prune that disagreed
+// with the apply would hand the list back and forth on every reconcile.
+func TestServicePortsPrunePatchClaimsTheDesiredPort(t *testing.T) {
+	tests := []struct {
+		name string
+		port *int32
+		want float64 // encoding/json decodes every number into a float64
+	}{
+		{name: "unset falls back to the CRD default", port: nil, want: 8080},
+		{name: "explicit port is used as given", port: int32Ptr(3000), want: 3000},
+	}
 
-	dep := &appsv1.Deployment{}
-	setDeploymentSpec(app, dep)
-	svc := &corev1.Service{}
-	setServiceSpec(app, svc)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := sampleApp()
+			app.Spec.Port = tc.port
 
-	for key, value := range want {
-		if got := dep.Labels[key]; got != value {
-			t.Errorf("Deployment labels[%q] = %q, want %q", key, got, value)
-		}
-		if got := svc.Labels[key]; got != value {
-			t.Errorf("Service labels[%q] = %q, want %q", key, got, value)
-		}
+			got, err := servicePortsPrunePatch(app)
+			if err != nil {
+				t.Fatalf("servicePortsPrunePatch() failed: %v", err)
+			}
+
+			// Compared as a decoded document, not as bytes: the patch is JSON, and
+			// neither key order nor whitespace is part of what the API server reads.
+			var gotDocument any
+			if err := json.Unmarshal(got, &gotDocument); err != nil {
+				t.Fatalf("the patch is not valid JSON (%v): %s", err, got)
+			}
+
+			want := map[string]any{
+				"spec": map[string]any{
+					"ports": []any{
+						map[string]any{"$patch": "replace"},
+						map[string]any{
+							"port":       tc.want,
+							"protocol":   "TCP",
+							"targetPort": tc.want,
+						},
+					},
+				},
+			}
+			if !reflect.DeepEqual(gotDocument, want) {
+				t.Errorf("prune patch =\n%s\nwant\n%+v", got, want)
+			}
+		})
 	}
 }
 
-// Bosun asserts its two keys and nothing else about metadata.labels: Argo, Helm
-// and kubectl all stamp labels onto the objects they touch, and assigning the
-// map wholesale would delete theirs on every reconcile — an endless write-fight
-// with whoever put them there, and the end of the idempotence guarantee.
-func TestSettersPreserveForeignLabelsOnTheOwnedObjects(t *testing.T) {
-	const key, value = "argocd.argoproj.io/instance", "checkout"
-
+// The directive is the mechanism, not decoration: without `$patch: replace` a
+// strategic merge of a list-map merges bosun's entry *alongside* the foreign
+// ones instead of displacing them, which is precisely the two-port Service that
+// wedges the API server's validation. This test replays a real merge to prove
+// the patch replaces.
+func TestServicePortsPrunePatchReplacesTheWholeList(t *testing.T) {
 	app := sampleApp()
-	dep := liveDeployment()
-	dep.Labels = map[string]string{key: value}
-	svc := liveService()
-	svc.Labels = map[string]string{key: value}
+	live := liveService(
+		corev1.ServicePort{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9090)},
+		corev1.ServicePort{Name: "metrics", Port: 9100, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9100)},
+	)
 
-	setDeploymentSpec(app, dep)
-	setServiceSpec(app, svc)
+	original, err := json.Marshal(live)
+	if err != nil {
+		t.Fatalf("marshalling the live Service failed: %v", err)
+	}
+	patch, err := servicePortsPrunePatch(app)
+	if err != nil {
+		t.Fatalf("servicePortsPrunePatch() failed: %v", err)
+	}
 
-	if got := dep.Labels[key]; got != value {
-		t.Errorf("Deployment labels[%q] = %q, want %q (a foreign label must survive)", key, got, value)
+	merged, err := strategicpatch.StrategicMergePatch(original, patch, corev1.Service{})
+	if err != nil {
+		t.Fatalf("applying the prune patch failed: %v", err)
 	}
-	if got := svc.Labels[key]; got != value {
-		t.Errorf("Service labels[%q] = %q, want %q (a foreign label must survive)", key, got, value)
+	got := &corev1.Service{}
+	if err := json.Unmarshal(merged, got); err != nil {
+		t.Fatalf("decoding the patched Service failed: %v", err)
 	}
-	if got := dep.Labels["app.kubernetes.io/managed-by"]; got != managedByLabelValue {
-		t.Errorf("Deployment labels[managed-by] = %q, want %q", got, managedByLabelValue)
+
+	// Unnamed on purpose: with the list claimed exclusively a name is not needed
+	// for validity, and staying unnamed makes the claim self-enforcing — the API
+	// server rejects any foreign apply that adds a second (necessarily named)
+	// port at the source.
+	want := []corev1.ServicePort{{Port: 9090, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(9090)}}
+	if !reflect.DeepEqual(got.Spec.Ports, want) {
+		t.Errorf("spec.ports after the prune = %+v, want exactly %+v — the foreign ports were merged rather than displaced, "+
+			"so the patch no longer carries a working $patch: replace directive", got.Spec.Ports, want)
 	}
-	if got := svc.Labels["app.kubernetes.io/managed-by"]; got != managedByLabelValue {
-		t.Errorf("Service labels[managed-by] = %q, want %q", got, managedByLabelValue)
+
+	// The claim is on the port list alone. A patch that reached wider would blank
+	// clusterIP, which is immutable and would be rejected outright.
+	if got.Spec.ClusterIP != live.Spec.ClusterIP {
+		t.Errorf("spec.clusterIP after the prune = %q, want it untouched at %q", got.Spec.ClusterIP, live.Spec.ClusterIP)
+	}
+	if !reflect.DeepEqual(got.Spec.Selector, live.Spec.Selector) {
+		t.Errorf("spec.selector after the prune = %v, want it untouched at %v", got.Spec.Selector, live.Spec.Selector)
 	}
 }
 

@@ -13,9 +13,12 @@ package controller_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,11 +26,15 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
+	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -35,7 +42,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	platformv1alpha1 "github.com/dz3ka/bosun/api/v1alpha1"
@@ -53,6 +62,33 @@ const (
 	conditionReasonReconcileFailed = "ReconcileFailed"
 	conditionReasonAvailable       = "Available"
 )
+
+// Field manager names, restated for the same reason the event reasons above are:
+// what the API server records in .metadata.managedFields is a string, and a test
+// that read the controller's constant would assert a variable name instead of
+// the identity every apply is filed under.
+//
+// m1FieldManager is not bosun's — it stands in for whatever wrote the Deployment
+// before this milestone. M1 used controllerutil.CreateOrUpdate, whose Create and
+// Update land under whichever manager name the client sends, so the tests pick a
+// plausible one and set it explicitly (controllerutil.CreateOrUpdate takes no
+// options, so the alternative would be a name the API server derives from the
+// User-Agent — real, but not assertable).
+const (
+	bosunFieldManager = "bosun-managedapp-controller"
+	m1FieldManager    = "manager"
+
+	// The container bosun configures, restated for the same reason: the
+	// controller's constant is unexported, and the name is a list-map key the API
+	// server records in managedFields, so it is API surface here.
+	bosunContainerName = "app"
+)
+
+// The log line that says an apply changed something. A converged reconcile must
+// not emit it: it is the operator's only cheap signal that two field managers
+// are trading writes, so a controller that logs it forever is a controller
+// writing forever.
+const logOwnedObjectConverged = "Owned object converged"
 
 // pollInterval/pollTimeout bound the one test that waits on a running manager.
 // Everything else is synchronous by construction.
@@ -159,28 +195,70 @@ func newNamespace(ctx context.Context, t *testing.T, c client.Client) string {
 	return ns.Name
 }
 
-// writeCountingClient counts the writes a reconcile issues.
+// writeCounts separates the two kinds of request a reconcile can issue, because
+// server-side apply changed what idempotence means. Under CreateOrUpdate the
+// claim was "an unchanged reconcile issues no write at all". Under SSA the
+// reconciler applies both owned objects unconditionally on every pass and lets
+// the API server resolve an unchanged apply to a no-op, so the claim is now "an
+// unchanged reconcile mutates nothing": a fixed, small number of applies, and
+// zero of everything else. A single conflated counter cannot state that — it
+// would either forbid the applies the design requires or permit the mutations it
+// forbids.
+type writeCounts struct {
+	// applies counts server-side apply requests. One per owned object per pass
+	// is the designed steady state; more means the reconciler is applying in a
+	// loop of its own.
+	applies int
+
+	// mutations counts every other write — Create, Update, Patch and status
+	// Update. Any of these on a converged reconcile is a defect.
+	mutations int
+
+	// patches counts the Patch requests inside that total, separately, because
+	// exactly one thing issues them: the conditional strategic-merge prune of the
+	// Service's port list. Conflated into mutations it would still fail an
+	// unconditional prune, but it would fail saying "some write happened" rather
+	// than naming the write, and this is the one counter whose designed value is
+	// zero on every pass that has nothing to prune.
+	patches int
+}
+
+// writeCountingClient counts the requests a reconcile issues.
 //
 // It exists because resourceVersion cannot prove "no write happened": the API
-// server detects a no-op update and returns the stored object without bumping
-// it, so an idempotence test built on resourceVersion alone stays green even for
-// a reconciler that writes on every single pass. The count is the proof; the
+// server detects a no-op write and returns the stored object without bumping it,
+// so an idempotence test built on resourceVersion alone stays green even for a
+// reconciler that writes on every single pass. The counts are the proof; the
 // resourceVersion checks stay as the user-visible half of the same claim.
+//
+// Apply must be overridden even though it only increments a counter: without it
+// the method is promoted straight off the embedded client.Client, the owned
+// objects reach the API server uncounted, and the idempotence assertions become
+// vacuous for exactly the two writes this milestone is about.
 type writeCountingClient struct {
 	client.Client
 
 	// A pointer because the wrapper is stored by value in the reconciler and
 	// controller-runtime hands it around by value too.
-	writes *int
+	counts *writeCounts
+}
+
+func (c writeCountingClient) Apply(
+	ctx context.Context,
+	obj runtime.ApplyConfiguration,
+	opts ...client.ApplyOption,
+) error {
+	c.counts.applies++
+	return c.Client.Apply(ctx, obj, opts...)
 }
 
 func (c writeCountingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
-	*c.writes++
+	c.counts.mutations++
 	return c.Client.Create(ctx, obj, opts...)
 }
 
 func (c writeCountingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
-	*c.writes++
+	c.counts.mutations++
 	return c.Client.Update(ctx, obj, opts...)
 }
 
@@ -190,18 +268,19 @@ func (c writeCountingClient) Patch(
 	patch client.Patch,
 	opts ...client.PatchOption,
 ) error {
-	*c.writes++
+	c.counts.mutations++
+	c.counts.patches++
 	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
 func (c writeCountingClient) Status() client.SubResourceWriter {
-	return writeCountingStatusWriter{SubResourceWriter: c.Client.Status(), writes: c.writes}
+	return writeCountingStatusWriter{SubResourceWriter: c.Client.Status(), counts: c.counts}
 }
 
 type writeCountingStatusWriter struct {
 	client.SubResourceWriter
 
-	writes *int
+	counts *writeCounts
 }
 
 func (w writeCountingStatusWriter) Update(
@@ -209,8 +288,34 @@ func (w writeCountingStatusWriter) Update(
 	obj client.Object,
 	opts ...client.SubResourceUpdateOption,
 ) error {
-	*w.writes++
+	w.counts.mutations++
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+// recordingSink captures the messages the reconciler logs, so a test can assert
+// on what it did *not* say. The reconciler reads its logger with
+// logf.FromContext, so a context carrying this sink is the whole seam — no
+// production code knows it is being watched.
+//
+// No mutex: every reconcile that uses this is invoked directly from the test
+// goroutine. The one test that runs a real manager does not capture logs.
+type recordingSink struct {
+	messages *[]string
+}
+
+func (s recordingSink) Init(logr.RuntimeInfo)               {}
+func (s recordingSink) Enabled(int) bool                    { return true }
+func (s recordingSink) Info(_ int, msg string, _ ...any)    { *s.messages = append(*s.messages, msg) }
+func (s recordingSink) Error(_ error, msg string, _ ...any) { *s.messages = append(*s.messages, msg) }
+func (s recordingSink) WithValues(_ ...any) logr.LogSink    { return s }
+func (s recordingSink) WithName(_ string) logr.LogSink      { return s }
+
+// captureLogs returns a context the reconciler logs into, and the slice those
+// messages land in. Only the message is kept: the key/value pairs are the
+// operator's detail, while the message is the identity of the line.
+func captureLogs(ctx context.Context) (context.Context, *[]string) {
+	messages := new([]string)
+	return logf.IntoContext(ctx, logr.New(recordingSink{messages: messages})), messages
 }
 
 // newReconciler builds the reconciler under test, a recorder whose events the
@@ -220,16 +325,16 @@ func (w writeCountingStatusWriter) Update(
 // server because a broadcaster delivers asynchronously, which would turn every
 // event assertion into a poll; the one test that runs a real manager checks the
 // API-server-side Event objects instead.
-func newReconciler(t *testing.T) (*controller.ManagedAppReconciler, *record.FakeRecorder, *int) {
+func newReconciler(t *testing.T) (*controller.ManagedAppReconciler, *record.FakeRecorder, *writeCounts) {
 	t.Helper()
 
-	writes := new(int)
+	counts := new(writeCounts)
 	recorder := record.NewFakeRecorder(32)
 	reconciler := &controller.ManagedAppReconciler{
-		Client:   writeCountingClient{Client: envtestClient(t), writes: writes},
+		Client:   writeCountingClient{Client: envtestClient(t), counts: counts},
 		Recorder: recorder,
 	}
-	return reconciler, recorder, writes
+	return reconciler, recorder, counts
 }
 
 // createApp stores a ManagedApp and returns what the API server made of it,
@@ -397,6 +502,195 @@ func assertLabels(t *testing.T, got, want map[string]string, what string) {
 	}
 }
 
+// assertHasLabels checks that got contains every pair in want, and says nothing
+// about the rest. It is the subset counterpart of assertLabels: the SSA tests
+// care that a label survived, not that the map is exactly what bosun stamped —
+// asserting the whole map is what the milestone stopped doing.
+func assertHasLabels(t *testing.T, got, want map[string]string, what string) {
+	t.Helper()
+
+	for key, value := range want {
+		if got[key] != value {
+			t.Errorf("%s[%q] = %q, want %q (whole map: %v)", what, key, got[key], value, got)
+		}
+	}
+}
+
+// containerNamed returns the pod-template container with the given name.
+// Looking a container up by name rather than by index is the point of a
+// listType=map list: after a third party has added one, the index of bosun's own
+// container is not a fact any test may assume.
+func containerNamed(t *testing.T, dep *appsv1.Deployment, name string) corev1.Container {
+	t.Helper()
+
+	for _, container := range dep.Spec.Template.Spec.Containers {
+		if container.Name == name {
+			return container
+		}
+	}
+
+	var have []string
+	for _, container := range dep.Spec.Template.Spec.Containers {
+		have = append(have, container.Name)
+	}
+	t.Fatalf("no container named %q in %s/%s; have %v", name, dep.Namespace, dep.Name, have)
+	return corev1.Container{}
+}
+
+// applyAsForeignManager writes ac under someone else's field manager, forcing
+// ownership of whatever it names. That is what a mesh injector, an Argo sync or
+// a hand-run `kubectl apply --server-side` looks like to the API server, and it
+// is the only way to produce the co-ownership bosun then has to deal with: an
+// Apply-operation entry, which conflicts differently from the Update-operation
+// entry a CreateOrUpdate controller leaves behind.
+func applyAsForeignManager(
+	ctx context.Context,
+	t *testing.T,
+	manager string,
+	ac *appsv1ac.DeploymentApplyConfiguration,
+) {
+	t.Helper()
+
+	if err := envtestClient(t).Apply(ctx, ac, client.FieldOwner(manager), client.ForceOwnership); err != nil {
+		t.Fatalf("apply Deployment as field manager %q: %v", manager, err)
+	}
+}
+
+// managedFieldsEntry finds the .metadata.managedFields entry a field manager
+// wrote with a given operation. Entries are keyed by that pair, so one manager
+// that both Updated and Applied an object has two of them and they own different
+// fields; picking by name alone would assert against whichever the API server
+// happened to list first.
+func managedFieldsEntry(
+	t *testing.T,
+	entries []metav1.ManagedFieldsEntry,
+	manager string,
+	operation metav1.ManagedFieldsOperationType,
+) metav1.ManagedFieldsEntry {
+	t.Helper()
+
+	var have []string
+	for _, entry := range entries {
+		if entry.Manager == manager && entry.Operation == operation {
+			return entry
+		}
+		have = append(have, fmt.Sprintf("%s/%s", entry.Manager, entry.Operation))
+	}
+
+	t.Fatalf("no managedFields entry for manager %q operation %q; have %v", manager, operation, have)
+	return metav1.ManagedFieldsEntry{}
+}
+
+// assertOwnsField walks an entry's fieldsV1 set to the given path. fieldsV1 is
+// JSON whose keys name the owned fields: "f:<name>" for a struct field and
+// "k:{...}" for one entry of a listType=map list, nested exactly like the object
+// itself.
+//
+// Walking it beats comparing the serialised blob, which would break the day the
+// API server defaults one more field somewhere else in the object — a change to
+// the test's environment, not to the ownership claim under test.
+func assertOwnsField(t *testing.T, entry metav1.ManagedFieldsEntry, path ...string) {
+	t.Helper()
+
+	if entry.FieldsV1 == nil {
+		t.Fatalf("managedFields entry %q/%s carries no fieldsV1", entry.Manager, entry.Operation)
+	}
+	// GetRawBytes rather than the Raw field: apimachinery deprecated direct
+	// access so the representation behind FieldsV1 can change, and the accessor
+	// is the part that is promised to keep returning the JSON below.
+	var fields map[string]any
+	if err := json.Unmarshal(entry.FieldsV1.GetRawBytes(), &fields); err != nil {
+		t.Fatalf("decode fieldsV1 of %q/%s: %v", entry.Manager, entry.Operation, err)
+	}
+
+	cursor := any(fields)
+	for depth, key := range path {
+		node, ok := cursor.(map[string]any)
+		if !ok {
+			t.Errorf("fieldsV1 of %q/%s: %v is a leaf, want it to contain %q",
+				entry.Manager, entry.Operation, path[:depth], key)
+			return
+		}
+		child, ok := node[key]
+		if !ok {
+			t.Errorf("fieldsV1 of %q/%s does not own %v: no %q under %v (has %v)",
+				entry.Manager, entry.Operation, path, key, path[:depth], slices.Sorted(maps.Keys(node)))
+			return
+		}
+		cursor = child
+	}
+}
+
+// containerFieldPath spells out the fieldsV1 path to one field of one container,
+// including the list-map key the API server writes for the containers list.
+func containerFieldPath(container, field string) []string {
+	return []string{
+		"f:spec", "f:template", "f:spec", "f:containers",
+		fmt.Sprintf("k:{\"name\":%q}", container),
+		field,
+	}
+}
+
+// servicePortFieldPath spells out the fieldsV1 path to one entry of a Service's
+// port list. That list is keyed by (port, protocol) rather than by name, which is
+// the whole reason bosun claims it exclusively: change the number and the key
+// bosun owns simply ceases to exist.
+func servicePortFieldPath(port int32) []string {
+	return []string{
+		"f:spec", "f:ports",
+		fmt.Sprintf("k:{\"port\":%d,\"protocol\":\"TCP\"}", port),
+	}
+}
+
+// findManagedFieldsEntry is managedFieldsEntry's non-fatal counterpart, for the
+// claims an *absent* entry also satisfies. The strategic-merge prune leaves a
+// second entry under bosun's manager with operation Update; whether the API
+// server drops it once the following apply has taken its fields back is not
+// something the design relies on, so a test may not require it to be there.
+func findManagedFieldsEntry(
+	entries []metav1.ManagedFieldsEntry,
+	manager string,
+	operation metav1.ManagedFieldsOperationType,
+) (metav1.ManagedFieldsEntry, bool) {
+	for _, entry := range entries {
+		if entry.Manager == manager && entry.Operation == operation {
+			return entry, true
+		}
+	}
+	return metav1.ManagedFieldsEntry{}, false
+}
+
+// assertDoesNotOwnField is assertOwnsField's negative: it fails when an entry's
+// fieldsV1 set reaches the whole path. Ownership of a *prefix* is not a failure —
+// owning f:spec says nothing about owning f:spec/f:ports.
+func assertDoesNotOwnField(t *testing.T, entry metav1.ManagedFieldsEntry, path ...string) {
+	t.Helper()
+
+	if entry.FieldsV1 == nil {
+		return
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(entry.FieldsV1.GetRawBytes(), &fields); err != nil {
+		t.Fatalf("decode fieldsV1 of %q/%s: %v", entry.Manager, entry.Operation, err)
+	}
+
+	cursor := any(fields)
+	for _, key := range path {
+		node, ok := cursor.(map[string]any)
+		if !ok {
+			return
+		}
+		child, ok := node[key]
+		if !ok {
+			return
+		}
+		cursor = child
+	}
+
+	t.Errorf("fieldsV1 of %q/%s owns %v, want it to own no part of that path (whole set: %s)",
+		entry.Manager, entry.Operation, path, entry.FieldsV1.GetRawBytes())
+}
+
 func TestReconcileCreatesTheOwnedDeploymentAndService(t *testing.T) {
 	ctx := t.Context()
 	c := envtestClient(t)
@@ -507,48 +801,687 @@ func TestReconcileCreatesTheOwnedDeploymentAndService(t *testing.T) {
 // every write wakes its own watch, so a reconciler that rewrites unchanged
 // objects reconciles forever at whatever rate the rate limiter allows.
 //
-// "No error" would not prove it, and neither would resourceVersion on its own —
-// the API server drops a no-op update without bumping it. So the write count is
-// the assertion that would fail, and the resourceVersions are the user-visible
-// half of the same claim.
+// Server-side apply restates the claim rather than weakening it. M1 asserted "an
+// unchanged reconcile issues no request at all", which it could, because
+// CreateOrUpdate read the object and decided in-process whether to write. This
+// reconciler applies both owned objects on every single pass by design and lets
+// the API server decide, so the claim is now "an unchanged reconcile *mutates*
+// nothing": exactly two applies, zero writes of any other kind, and — the part
+// that does the real work — not one of the three resourceVersions moves.
+//
+// That is strictly stronger than M1's version, because M1's write count was a
+// claim about the controller's own bookkeeping, checked against the object it had
+// just read. Here the same claim survives a full round trip: the API server
+// received both requests, merged them against what it had stored, and concluded
+// there was nothing to write. Nothing in the reconciler is trusted to have
+// diffed correctly, because nothing in the reconciler diffs at all.
+//
+// Five assertions, because each of them fails for a different defect: the apply
+// count catches a reconciler that applies in a loop, the mutation count catches a
+// fall-back to Update, the resourceVersions catch an apply that is subtly not
+// converged (a defaulted field bosun claims with a different value churns here
+// and nowhere else), the events catch a Created event announced twice, and the
+// log line catches the hot loop an operator would otherwise only see as noise.
 func TestReconcileIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	c := envtestClient(t)
 	namespace := newNamespace(ctx, t, c)
-	reconciler, recorder, writes := newReconciler(t)
+	reconciler, recorder, counts := newReconciler(t)
 
 	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
 
-	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+	// The first pass is the control for every assertion made about the second.
+	// Each of those is an absence — no mutation, no event, no log line — and an
+	// absence proves nothing unless the presence has been seen on the same wiring:
+	// a log sink that captured nothing, or a counter that intercepted nothing,
+	// would look exactly like a perfectly idempotent reconciler.
+	firstCtx, firstLogged := captureLogs(ctx)
+	if err := reconcileOnce(firstCtx, t, reconciler, namespace, app.Name); err != nil {
 		t.Fatalf("first Reconcile: %v", err)
 	}
-	if *writes == 0 {
-		t.Fatal("writes on the first Reconcile = 0, want the Deployment, Service and status writes")
+	if counts.applies != 2 {
+		t.Fatalf("applies on the first Reconcile = %d, want 2 (Deployment and Service)", counts.applies)
+	}
+	if counts.mutations != 1 {
+		t.Fatalf("mutations on the first Reconcile = %d, want 1 (the status update)", counts.mutations)
+	}
+	if !slices.Contains(*firstLogged, logOwnedObjectConverged) {
+		t.Fatalf("logged %v on the creating Reconcile, want a %q line: without one, "+
+			"the assertion below that the second pass logs nothing proves nothing",
+			*firstLogged, logOwnedObjectConverged)
 	}
 	depVersion := getDeployment(ctx, t, namespace, app.Name).ResourceVersion
 	svcVersion := getService(ctx, t, namespace, app.Name).ResourceVersion
 	appVersion := getApp(ctx, t, namespace, app.Name).ResourceVersion
 	recordedReasons(t, recorder)
-	*writes = 0
+	*counts = writeCounts{}
 
-	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+	loggedCtx, logged := captureLogs(ctx)
+	if err := reconcileOnce(loggedCtx, t, reconciler, namespace, app.Name); err != nil {
 		t.Fatalf("second Reconcile: %v", err)
 	}
 
-	if *writes != 0 {
-		t.Errorf("writes on an unchanged Reconcile = %d, want 0", *writes)
+	if counts.applies != 2 {
+		t.Errorf("applies on an unchanged Reconcile = %d, want 2 (both owned objects, unconditionally)", counts.applies)
+	}
+	if counts.mutations != 0 {
+		t.Errorf("Create/Update/Patch/status writes on an unchanged Reconcile = %d, want 0", counts.mutations)
+	}
+	// Stated separately from the line above because it is the assertion that fails
+	// the day someone makes the Service port prune unconditional: the prune costs
+	// a PATCH round trip, and a converged Service has nothing to prune, so the
+	// steady state must issue none. Two extra requests per reconcile forever is
+	// the cost, and a no-op strategic merge is not known to leave managedFields
+	// alone — if it rewrote them the resourceVersion would move and the Owns()
+	// watch would feed this controller its own writes.
+	if counts.patches != 0 {
+		t.Errorf("Patch requests on an unchanged Reconcile = %d, want 0 "+
+			"(the Service port prune is conditional, and the converged list already matches)", counts.patches)
 	}
 	if got := getDeployment(ctx, t, namespace, app.Name).ResourceVersion; got != depVersion {
-		t.Errorf("Deployment resourceVersion = %q, want %q (no write on an unchanged reconcile)", got, depVersion)
+		t.Errorf("Deployment resourceVersion = %q, want %q (a converged apply is a server-side no-op)", got, depVersion)
 	}
 	if got := getService(ctx, t, namespace, app.Name).ResourceVersion; got != svcVersion {
-		t.Errorf("Service resourceVersion = %q, want %q (no write on an unchanged reconcile)", got, svcVersion)
+		t.Errorf("Service resourceVersion = %q, want %q (a converged apply is a server-side no-op)", got, svcVersion)
 	}
 	if got := getApp(ctx, t, namespace, app.Name).ResourceVersion; got != appVersion {
 		t.Errorf("ManagedApp resourceVersion = %q, want %q (no status write when nothing changed)", got, appVersion)
 	}
 	if reasons := recordedReasons(t, recorder); len(reasons) != 0 {
 		t.Errorf("events on an unchanged reconcile = %v, want none", reasons)
+	}
+	if slices.Contains(*logged, logOwnedObjectConverged) {
+		t.Errorf("logged %v on an unchanged reconcile, want no %q line", *logged, logOwnedObjectConverged)
+	}
+}
+
+// unreadableOwnedObjectCache fails every read of an owned object the way a
+// broken informer does — with a server error rather than a NotFound. It leaves
+// the ManagedApp read alone, because a reconcile that cannot read its own CR
+// returns before it writes anything, and the narration under test happens after
+// that point.
+//
+// A wrapper rather than a whole fake client: the applies still have to reach the
+// real API server, since the claim being tested is that they do.
+type unreadableOwnedObjectCache struct {
+	client.Client
+}
+
+func (c unreadableOwnedObjectCache) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	switch obj.(type) {
+	case *appsv1.Deployment, *corev1.Service:
+		// Internal error, deliberately: NotFound is the one error that carries
+		// knowledge ("it is not there"), and this test is about every other one.
+		return apierrors.NewInternalError(fmt.Errorf("read %s from the cache", key))
+	default:
+		return c.Client.Get(ctx, key, obj, opts...)
+	}
+}
+
+// An unreadable cache must cost a log line, never a write, and never a claim
+// about something the reconciler cannot know.
+//
+// The reconciler narrates a write by comparing the resourceVersion before the
+// apply with the one after, and "before" comes from the cache. When that read
+// fails for any reason other than NotFound there is no "before" — but an empty
+// string is also what a brand-new object reads as, so a reconciler that treated
+// the two alike would announce a Created event on every single pass for as long
+// as the failure lasted. Created is the one event that says something happened
+// *once*, so a stream of them is not noise, it is a false statement about the
+// cluster, and it outlives the failure in `kubectl describe`.
+//
+// The third assertion is what makes the other two worth making. Silence is easy
+// to get by doing nothing at all; the objects have to be in the API server
+// afterwards, written by the very pass that said nothing about them.
+//
+// The first app is the control: on the same wiring, with the cache readable, the
+// creation is announced. Without it the assertions below could not tell a
+// reconciler that stayed silent from a recorder and a log sink that never
+// captured anything.
+func TestReconcileStaysSilentWhenTheCacheCannotBeRead(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, counts := newReconciler(t)
+
+	control := createApp(ctx, t, namespace, "readable-cache", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	controlCtx, controlLogged := captureLogs(ctx)
+	if err := reconcileOnce(controlCtx, t, reconciler, namespace, control.Name); err != nil {
+		t.Fatalf("control Reconcile: %v", err)
+	}
+	if !slices.Contains(*controlLogged, logOwnedObjectConverged) {
+		t.Fatalf("control Reconcile logged %v, want a %q line", *controlLogged, logOwnedObjectConverged)
+	}
+	if reasons := recordedReasons(t, recorder); !containsReason(reasons, corev1.EventTypeNormal+" "+eventReasonCreated) {
+		t.Fatalf("control Reconcile recorded %v, want a Created event", reasons)
+	}
+	*counts = writeCounts{}
+
+	app := createApp(ctx, t, namespace, "unreadable-cache", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	reconciler.Client = unreadableOwnedObjectCache{Client: reconciler.Client}
+
+	loggedCtx, logged := captureLogs(ctx)
+	if err := reconcileOnce(loggedCtx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile with an unreadable cache: %v", err)
+	}
+
+	if reasons := recordedReasons(t, recorder); containsReason(reasons, corev1.EventTypeNormal+" "+eventReasonCreated) {
+		t.Errorf("recorded events = %v, want no Created event: the reconciler cannot know the objects were new", reasons)
+	}
+	if slices.Contains(*logged, logOwnedObjectConverged) {
+		t.Errorf("logged %v, want no %q line: there is no before/after pair to compare", *logged, logOwnedObjectConverged)
+	}
+
+	if counts.applies != 2 {
+		t.Errorf("applies = %d, want 2 (Deployment and Service): an unreadable cache costs a log line, not a write",
+			counts.applies)
+	}
+	getDeployment(ctx, t, namespace, app.Name)
+	getService(ctx, t, namespace, app.Name)
+}
+
+// Adoption is the one thing every existing cluster does on the day this
+// milestone ships, and there is no second chance at it: every Deployment bosun
+// already manages was written by controllerutil.CreateOrUpdate, so the API
+// server holds an Update-operation manager entry owning precisely the fields
+// bosun now wants to apply. An apply that touches a field owned by another
+// manager is rejected with a 409 unless it forces ownership — so a reconciler
+// that dropped client.ForceOwnership would not degrade gracefully, it would fail
+// every reconcile of every pre-existing app, forever, with drift uncorrected and
+// Ready stuck False. Nothing else in this suite would notice: every other test
+// starts from an empty namespace, where there is no prior owner to conflict with.
+//
+// The negative control below is load-bearing. "No conflict" is only evidence if
+// there was a conflict to have.
+func TestReconcileAdoptsADeploymentLeftBehindByCreateOrUpdate(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image:    "nginx:1.27",
+		Replicas: int32Ptr(2),
+		Port:     int32Ptr(9090),
+	})
+
+	// M1's field shape, field for field: the two identifying labels on metadata,
+	// spec.replicas, the selector, the pod-template labels, and one container
+	// carrying name, image and a TCP port. Written as a whole typed object,
+	// because that is what CreateOrUpdate sent.
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      app.Name,
+			Labels:    wantSelectorLabels(app.Name),
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: int32Ptr(2),
+			Selector: &metav1.LabelSelector{MatchLabels: wantSelectorLabels(app.Name)},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: wantSelectorLabels(app.Name)},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  bosunContainerName,
+						Image: "nginx:1.20",
+						Ports: []corev1.ContainerPort{{ContainerPort: 9090, Protocol: corev1.ProtocolTCP}},
+					}},
+				},
+			},
+		},
+	}
+	if err := controllerutil.SetControllerReference(app, dep, testScheme); err != nil {
+		t.Fatalf("set the controller reference the way M1 did: %v", err)
+	}
+	if err := c.Create(ctx, dep, client.FieldOwner(m1FieldManager)); err != nil {
+		t.Fatalf("create the pre-SSA Deployment: %v", err)
+	}
+
+	// The drift correction M1 would have issued on some later reconcile. It is
+	// what moves the image out of the Create entry and into an Update entry —
+	// operation Update is the case the ADR calls out, and the image is the field
+	// this test then watches bosun take back.
+	dep.Spec.Template.Spec.Containers[0].Image = "nginx:1.25"
+	if err := c.Update(ctx, dep, client.FieldOwner(m1FieldManager)); err != nil {
+		t.Fatalf("hand-edit the pre-SSA Deployment as its own field manager: %v", err)
+	}
+
+	m1Entry := managedFieldsEntry(t, getDeployment(ctx, t, namespace, app.Name).ManagedFields,
+		m1FieldManager, metav1.ManagedFieldsOperationUpdate)
+	assertOwnsField(t, m1Entry, containerFieldPath(bosunContainerName, "f:image")...)
+
+	// The negative control: an apply that does not force ownership is rejected
+	// over these fields. If this stops conflicting, the assertions below stop
+	// meaning anything and this test must be repaired rather than trusted.
+	probe := appsv1ac.Deployment(app.Name, namespace).
+		WithSpec(appsv1ac.DeploymentSpec().WithReplicas(9))
+	if err := c.Apply(ctx, probe, client.FieldOwner("conflict-probe")); !apierrors.IsConflict(err) {
+		t.Fatalf("unforced apply over %q's fields: error = %v, want a 409 conflict", m1FieldManager, err)
+	}
+
+	err := reconcileOnce(ctx, t, reconciler, namespace, app.Name)
+	if apierrors.IsConflict(err) {
+		t.Fatalf("Reconcile = %v, want no conflict: adopting a CreateOrUpdate-era Deployment "+
+			"is exactly what client.ForceOwnership exists for", err)
+	}
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	adopted := getDeployment(ctx, t, namespace, app.Name)
+	if got := containerNamed(t, adopted, bosunContainerName).Image; got != "nginx:1.27" {
+		t.Errorf("container image = %q, want %q (the stale image was not corrected)", got, "nginx:1.27")
+	}
+	if got := int32Value(t, adopted.Spec.Replicas, "Deployment replicas"); got != 2 {
+		t.Errorf("Deployment replicas = %d, want 2", got)
+	}
+
+	// The adoption itself, as the API server recorded it: an Apply entry under
+	// bosun's field manager, owning the fields it asserts. This is what makes the
+	// next reconcile a no-op instead of another fight.
+	bosunEntry := managedFieldsEntry(t, adopted.ManagedFields, bosunFieldManager, metav1.ManagedFieldsOperationApply)
+	assertOwnsField(t, bosunEntry, "f:spec", "f:replicas")
+	assertOwnsField(t, bosunEntry, containerFieldPath(bosunContainerName, "f:name")...)
+	assertOwnsField(t, bosunEntry, containerFieldPath(bosunContainerName, "f:image")...)
+	assertOwnsField(t, bosunEntry, containerFieldPath(bosunContainerName, "f:ports")...)
+}
+
+// The other conflict, and a different code path in the API server: a co-owner
+// that applied rather than updated. Adoption meets an Update entry, whose fields
+// an apply may simply take over; here bosun meets an Apply-operation manager
+// that legitimately owns spec.replicas and disagrees about its value, which is
+// the conflict server-side apply was designed to report rather than resolve.
+//
+// Forcing is the deliberate answer: reasserting a field bosun claims *is* the
+// drift correction this controller exists to perform. If this regressed, an
+// autoscaler or a stray `kubectl apply --server-side` would take spec.replicas
+// away permanently and every subsequent reconcile would return a 409 — the app
+// would sit at someone else's replica count with a ReconcileFailed condition.
+func TestReconcileForcesReplicasBackFromAForeignApplyManager(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image:    "nginx:1.27",
+		Replicas: int32Ptr(2),
+	})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	applyAsForeignManager(ctx, t, "rogue-operator", appsv1ac.Deployment(app.Name, namespace).
+		WithSpec(appsv1ac.DeploymentSpec().WithReplicas(5)))
+
+	// The precondition, spelled out: the foreign manager really did take the
+	// field, so what follows is a forced hand-back and not a no-op.
+	hijacked := getDeployment(ctx, t, namespace, app.Name)
+	if got := int32Value(t, hijacked.Spec.Replicas, "Deployment replicas"); got != 5 {
+		t.Fatalf("Deployment replicas after the foreign apply = %d, want 5", got)
+	}
+	rogueEntry := managedFieldsEntry(t, hijacked.ManagedFields, "rogue-operator", metav1.ManagedFieldsOperationApply)
+	assertOwnsField(t, rogueEntry, "f:spec", "f:replicas")
+
+	err := reconcileOnce(ctx, t, reconciler, namespace, app.Name)
+	if apierrors.IsConflict(err) {
+		t.Fatalf("Reconcile = %v, want no conflict: a co-owner of spec.replicas is what "+
+			"client.ForceOwnership resolves", err)
+	}
+	if err != nil {
+		t.Fatalf("Reconcile after the foreign apply: %v", err)
+	}
+
+	restored := getDeployment(ctx, t, namespace, app.Name)
+	if got := int32Value(t, restored.Spec.Replicas, "Deployment replicas"); got != 2 {
+		t.Errorf("Deployment replicas = %d, want 2 (the desired count, forced back)", got)
+	}
+	assertOwnsField(t, managedFieldsEntry(t, restored.ManagedFields, bosunFieldManager,
+		metav1.ManagedFieldsOperationApply), "f:spec", "f:replicas")
+}
+
+// The narrowing this milestone is for, and the reason ADR-0009 is superseded
+// rather than amended.
+//
+// M1's setDeploymentSpec ended with `Containers = Containers[:1]` — the one
+// structural claim it made about the list — so a container injected by a service
+// mesh, a logging agent or a debug sidecar was deleted on the very next
+// reconcile, and re-injected, and deleted again: an unbounded write-fight between
+// bosun and the injector, with pods restarting through all of it. This test would
+// have failed under M1 by construction, whichever order the two containers ended
+// up in.
+//
+// It passes now because spec.template.spec.containers is a listType=map keyed by
+// name: bosun's apply claims the entry named "app" and says nothing about any
+// other, so the API server merges rather than replaces. Bosun asserts what it
+// configures and stops asserting the shape of everything around it.
+func TestReconcileLeavesAForeignSidecarContainerInPlace(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image: "nginx:1.27",
+		Port:  int32Ptr(9090),
+	})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	applyAsForeignManager(ctx, t, "mesh-injector", appsv1ac.Deployment(app.Name, namespace).
+		WithSpec(appsv1ac.DeploymentSpec().
+			WithTemplate(corev1ac.PodTemplateSpec().
+				WithSpec(corev1ac.PodSpec().
+					WithContainers(corev1ac.Container().
+						WithName("sidecar").
+						WithImage("busybox:1.36").
+						WithPorts(corev1ac.ContainerPort().
+							WithContainerPort(15020).
+							WithProtocol(corev1.ProtocolTCP)))))))
+
+	injected := getDeployment(ctx, t, namespace, app.Name)
+	if len(injected.Spec.Template.Spec.Containers) != 2 {
+		t.Fatalf("containers after the injection = %d, want 2 (app and sidecar)",
+			len(injected.Spec.Template.Spec.Containers))
+	}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile after the injection: %v", err)
+	}
+
+	merged := getDeployment(ctx, t, namespace, app.Name)
+	if got := len(merged.Spec.Template.Spec.Containers); got != 2 {
+		t.Fatalf("containers after the reconcile = %d, want 2: bosun claims the %q entry and no other",
+			got, bosunContainerName)
+	}
+	sidecar := containerNamed(t, merged, "sidecar")
+	if sidecar.Image != "busybox:1.36" {
+		t.Errorf("sidecar image = %q, want %q", sidecar.Image, "busybox:1.36")
+	}
+
+	// The sidecar's own port list, explicitly. Unlike the Service's spec.ports,
+	// containers[].ports is *not* claimed exclusively — bosun corrects nothing
+	// there and a stray container port simply persists — so this is the assertion
+	// that would fail if someone extended the Service prune to the pod template by
+	// symmetry. See pruneServicePorts for why that symmetry is false.
+	if len(sidecar.Ports) != 1 {
+		t.Fatalf("sidecar port count = %d, want 1: %+v", len(sidecar.Ports), sidecar.Ports)
+	}
+	if got := sidecar.Ports[0].ContainerPort; got != 15020 {
+		t.Errorf("sidecar port = %d, want 15020", got)
+	}
+
+	// The other half of the claim: surviving a foreign container must not cost
+	// bosun the fields it does own.
+	own := containerNamed(t, merged, bosunContainerName)
+	if own.Image != "nginx:1.27" {
+		t.Errorf("container %q image = %q, want %q", bosunContainerName, own.Image, "nginx:1.27")
+	}
+	if len(own.Ports) != 1 {
+		t.Fatalf("container %q port count = %d, want 1", bosunContainerName, len(own.Ports))
+	}
+	if own.Ports[0].ContainerPort != 9090 {
+		t.Errorf("container %q port = %d, want 9090", bosunContainerName, own.Ports[0].ContainerPort)
+	}
+}
+
+// The same narrowing, one field over. Labels are how everything else in a
+// cluster finds an object: Argo stamps its instance label, Helm its release
+// name, a mesh its injection toggle, a cost tool its cost centre. M1 stamped the
+// object's own labels key by key and already survived this, but assigned the pod
+// template's label map wholesale — so a template label a third party added was
+// deleted on the next reconcile, and with it the pods' only membership in
+// whatever selected them.
+//
+// Under SSA both maps merge, because bosun's apply names only its own two keys.
+func TestReconcileLeavesForeignLabelsInPlace(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	objectLabels := map[string]string{"argocd.argoproj.io/instance": "checkout"}
+	templateLabels := map[string]string{"sidecar.istio.io/inject": "true"}
+	applyAsForeignManager(ctx, t, "argocd-controller", appsv1ac.Deployment(app.Name, namespace).
+		WithLabels(objectLabels).
+		WithSpec(appsv1ac.DeploymentSpec().
+			WithTemplate(corev1ac.PodTemplateSpec().
+				WithLabels(templateLabels))))
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile after the foreign labels: %v", err)
+	}
+
+	merged := getDeployment(ctx, t, namespace, app.Name)
+	assertHasLabels(t, merged.Labels, objectLabels, "Deployment labels")
+	assertHasLabels(t, merged.Labels, wantSelectorLabels(app.Name), "Deployment labels")
+	assertHasLabels(t, merged.Spec.Template.Labels, templateLabels, "pod template labels")
+	assertHasLabels(t, merged.Spec.Template.Labels, wantSelectorLabels(app.Name), "pod template labels")
+}
+
+// The Service's port list is the one place the milestone claims *more* than
+// M1 did, and this is the drift that forces it.
+//
+// spec.ports is a listType=map keyed by (port, protocol), so an
+// Update-operation manager — a `kubectl edit svc` — that changes the port
+// *number* destroys the very key bosun's apply owns. structured-merge-diff
+// prunes only the entries in the applier's own previous set and then adds back
+// whatever an Update manager owns, so bosun's next apply *adds its port back*
+// beside the edited one. A Service with two ports requires a name on each, and
+// bosun's is unnamed, so from that moment every reconcile fails validation with
+// "spec.ports[0].name: Required value": Ready=False, ReconcileFailed, and a
+// Warning event on every pass, forever. ForceOwnership cannot rescue it either —
+// replaying the live list verbatim modifies nothing, so there is no conflict for
+// force to resolve.
+//
+// Hence the conditional strategic-merge `$patch: replace` this test exercises.
+func TestReconcileCorrectsAServicePortChangedByAnotherManager(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image: "nginx:1.27",
+		Port:  int32Ptr(8080),
+	})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	recordedReasons(t, recorder)
+
+	// A typed Update rather than an apply, deliberately: the failure mode needs an
+	// Update-operation manager entry, because that is the one addBackDanglingItems
+	// consults when it re-inserts a pruned list entry.
+	edited := getService(ctx, t, namespace, app.Name)
+	edited.Spec.Ports[0].Port = 9090
+	edited.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	if err := c.Update(ctx, edited, client.FieldOwner("kubectl-edit")); err != nil {
+		t.Fatalf("move the Service port as another field manager: %v", err)
+	}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile after the foreign port edit: %v", err)
+	}
+
+	corrected := getService(ctx, t, namespace, app.Name)
+
+	if len(corrected.Spec.Ports) != 1 {
+		t.Fatalf("Service port count = %d, want 1 (the exclusive claim replaces the list, "+
+			"it does not merge into it): %+v", len(corrected.Spec.Ports), corrected.Spec.Ports)
+	}
+	if got := corrected.Spec.Ports[0].Port; got != 8080 {
+		t.Errorf("Service port = %d, want 8080", got)
+	}
+	if got := corrected.Spec.Ports[0].TargetPort.IntValue(); got != 8080 {
+		t.Errorf("Service targetPort = %d, want 8080", got)
+	}
+
+	// The user-visible half of the same claim: the wedge announced itself as a
+	// Warning event on every single pass.
+	unwanted := corev1.EventTypeWarning + " " + eventReasonReconcileFailed
+	if reasons := recordedReasons(t, recorder); containsReason(reasons, unwanted) {
+		t.Errorf("recorded events = %v, want no %q", reasons, unwanted)
+	}
+
+	// Where the port list ends up owned — the half of D7 the design does
+	// guarantee.
+	applyEntry := managedFieldsEntry(t, corrected.ManagedFields, bosunFieldManager, metav1.ManagedFieldsOperationApply)
+	assertOwnsField(t, applyEntry, servicePortFieldPath(8080)...)
+
+	// The other half, as the run above actually shows it. The prune goes out under
+	// bosun's own field manager, and structured-merge-diff keys managers by name
+	// *and* operation, so bosun now has a second, Update-operation entry — and the
+	// apply that follows does not empty it. It cannot: the prune already made the
+	// list correct, so the apply modifies nothing, so there is no conflict for
+	// ForceOwnership to resolve. That is the very mechanism that stopped
+	// server-side apply from fixing this on its own, met again one step later. Both
+	// entries therefore co-own the same port entry, permanently, and this test
+	// asserts neither co-ownership nor its absence.
+	//
+	// What it does assert is that the Update entry holds no *stale* key.
+	// addBackDanglingItems re-inserts whatever an Update-operation manager owns, so
+	// a leftover 9090 here would be a foreign port resurrected by bosun's own next
+	// apply — the wedge, rebuilt out of bosun's own bookkeeping.
+	if updateEntry, ok := findManagedFieldsEntry(
+		corrected.ManagedFields, bosunFieldManager, metav1.ManagedFieldsOperationUpdate); ok {
+		assertDoesNotOwnField(t, updateEntry, servicePortFieldPath(9090)...)
+	}
+}
+
+// The M1 → M2 upgrade path, pinned. Every Service bosun already manages was
+// written by controllerutil.CreateOrUpdate — a plain Create, so the API server
+// holds a Create-operation entry owning the port list — and any of them whose
+// spec.port changed in the CR before the first reconcile under server-side apply
+// meets exactly the wedge above on the very first pass of the new binary. There
+// is no second chance at this one: without the prune the app never reconciles
+// green again.
+func TestReconcileAdoptsAnM1ServiceWhosePortChanged(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image: "nginx:1.27",
+		Port:  int32Ptr(9090),
+	})
+
+	// M1's setServiceSpec, field for field: the two identifying labels, the
+	// selector, and one unnamed port carrying port, targetPort and protocol —
+	// written as a whole typed object, because that is what CreateOrUpdate sent.
+	// The port is the CR's *old* value.
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      app.Name,
+			Labels:    wantSelectorLabels(app.Name),
+		},
+		Spec: corev1.ServiceSpec{
+			Selector: wantSelectorLabels(app.Name),
+			Ports: []corev1.ServicePort{{
+				Port:       8080,
+				TargetPort: intstr.FromInt32(8080),
+				Protocol:   corev1.ProtocolTCP,
+			}},
+		},
+	}
+	if err := controllerutil.SetControllerReference(app, svc, testScheme); err != nil {
+		t.Fatalf("set the controller reference the way M1 did: %v", err)
+	}
+	if err := c.Create(ctx, svc, client.FieldOwner(m1FieldManager)); err != nil {
+		t.Fatalf("create the pre-SSA Service: %v", err)
+	}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile over the M1 Service: %v", err)
+	}
+
+	adopted := getService(ctx, t, namespace, app.Name)
+
+	if len(adopted.Spec.Ports) != 1 {
+		t.Fatalf("Service port count = %d, want 1 (the M1 port must be replaced, not joined): %+v",
+			len(adopted.Spec.Ports), adopted.Spec.Ports)
+	}
+	if got := adopted.Spec.Ports[0].Port; got != 9090 {
+		t.Errorf("Service port = %d, want 9090 (the CR's current spec.port)", got)
+	}
+	if got := adopted.Spec.Ports[0].TargetPort.IntValue(); got != 9090 {
+		t.Errorf("Service targetPort = %d, want 9090", got)
+	}
+
+	// Adoption proper: the port list is bosun's to assert from here on, and no
+	// bosun entry still names the M1 port — an Update-operation manager holding
+	// the old key is what addBackDanglingItems would re-insert on the next apply.
+	assertOwnsField(t, managedFieldsEntry(t, adopted.ManagedFields, bosunFieldManager,
+		metav1.ManagedFieldsOperationApply), servicePortFieldPath(9090)...)
+	if updateEntry, ok := findManagedFieldsEntry(
+		adopted.ManagedFields, bosunFieldManager, metav1.ManagedFieldsOperationUpdate); ok {
+		assertDoesNotOwnField(t, updateEntry, servicePortFieldPath(8080)...)
+	}
+}
+
+// The other shape of the same wedge, and the one that shows why bosun's port
+// stays unnamed. Someone adds a second port by hand; the API server will not
+// accept that without a name on every port, so their edit names bosun's port too.
+// The exclusive claim discards both — list membership and the name that was
+// stamped onto bosun's own entry — and puts the single unnamed port back.
+//
+// Unnamed is what makes the claim self-enforcing rather than merely enforced: a
+// foreign *apply* that tried to add a second port would be rejected at source,
+// because the port it must not touch has no name to make the result valid.
+func TestReconcileRemovesAForeignSecondServicePort(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image: "nginx:1.27",
+		Port:  int32Ptr(8080),
+	})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	edited := getService(ctx, t, namespace, app.Name)
+	edited.Spec.Ports[0].Name = "http"
+	edited.Spec.Ports = append(edited.Spec.Ports, corev1.ServicePort{
+		Name:       "metrics",
+		Port:       9090,
+		TargetPort: intstr.FromInt32(9090),
+		Protocol:   corev1.ProtocolTCP,
+	})
+	if err := c.Update(ctx, edited, client.FieldOwner("kubectl-edit")); err != nil {
+		t.Fatalf("add a second Service port as another field manager: %v", err)
+	}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile after the second port was added: %v", err)
+	}
+
+	pruned := getService(ctx, t, namespace, app.Name)
+	if len(pruned.Spec.Ports) != 1 {
+		t.Fatalf("Service port count = %d, want 1 (bosun claims the whole list): %+v",
+			len(pruned.Spec.Ports), pruned.Spec.Ports)
+	}
+	if got := pruned.Spec.Ports[0].Port; got != 8080 {
+		t.Errorf("Service port = %d, want 8080", got)
+	}
+	if got := pruned.Spec.Ports[0].Name; got != "" {
+		t.Errorf("Service port name = %q, want it unnamed: a name is what would let a "+
+			"second port be added beside it", got)
 	}
 }
 

@@ -1,6 +1,6 @@
 # ADR-0009: Owned objects use `CreateOrUpdate`; server-side apply waits for M2
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0013](0013-server-side-apply-with-an-exclusive-service-port-claim.md)
 - **Date:** 2026-07-28
 - **Deciders:** Bogdan Dzekic
 

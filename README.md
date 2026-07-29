@@ -12,7 +12,8 @@ observable reality. Written in Go.*
 
 ## Status
 
-**M1 (controller + status) complete — a `ManagedApp` now runs something.**
+**M1 (controller + status) and M2 (server-side apply) complete — a `ManagedApp`
+now runs something.**
 Applying one produces a Deployment and a Service the operator owns, and the CR
 reports back what became of them: `observedGeneration` plus `Ready` and
 `Progressing` conditions on the status subresource (PRD F4), with Events on the
@@ -21,16 +22,104 @@ transitions worth reading in `kubectl describe` — `Created` per owned object,
 write does not land. The `Port` spec field arrived with them, since a
 Service has to publish something.
 
-What "owns" means here is narrower than it sounds, and deliberately so. Bosun
-asserts the fields it sets — the two `app.kubernetes.io` labels on each owned
-object, `spec.replicas`, the selector and pod-template labels, the single
-container's name, image and ports, and the Service's port, targetPort and
-protocol — and puts those back whenever they drift. Fields it does not set are
-left as it found them: a `command`, an `env` entry or a resource limit added to
-the owned Deployment by hand survives every reconcile. Reverting those needs
-per-field ownership, which is what server-side apply gives you and what M2 is
-for; a hand-maintained list of fields to blank would be the wrong mechanism and
-would be deleted again next milestone.
+What "owns" means here is per-field, and narrower than it sounds. Every write to
+an owned object is a server-side apply under the field manager
+`bosun-managedapp-controller` — with one deliberate exception, the Service port
+prune described below — so the API server records exactly which fields
+bosun claims — read them back yourself with `kubectl get deploy <name> -o yaml`
+and look at `.metadata.managedFields`. The name is spelled out in full because
+those entries are cluster-global: a bare `managedapp-controller` would collide
+with another vendor's kind-named controller, and a bare `bosun` could not
+attribute ownership once a second Bosun controller exists. It is effectively
+immutable — renaming it strands the entries already recorded under it.
+
+The claim, field for field. On the Deployment: `metadata.name`,
+`metadata.namespace`, the two `app.kubernetes.io/*` labels (`name` and
+`managed-by`), one controller owner reference, `spec.replicas`,
+`spec.selector.matchLabels` and `spec.template.metadata.labels` — those same two
+labels — and one container, the entry named `app`, and within it only `name`,
+`image` and a single `ports` entry of `containerPort` and `protocol: TCP`. On
+the Service: `metadata.name`, `metadata.namespace`, the same two labels, one
+owner reference, `spec.selector` (the same two labels again) and one `spec.ports`
+entry of `port`, `targetPort` and `protocol: TCP`. Nothing else is claimed — no
+`strategy`, no `resources`, no `restartPolicy`, no `spec.type`, no `clusterIP`.
+
+Bosun *forces* ownership of everything on that list, so a competing manager's
+edit to a claimed field is reverted on the next reconcile. That is the drift
+correction this operator exists to perform, and its known cost is that bosun will
+fight an HPA over `spec.replicas`. Everything off the list is left where it was:
+a `command`, `args`, an `env` entry, `resources`, a `volumeMount`, the Service's
+`type` and `clusterIP`, and every server-assigned default survive every
+reconcile — with one exception, a `nodePort` on a `type: NodePort` Service, which
+the port prune below reallocates whenever it fires.
+
+The claim is narrower still on list membership. `containers` and both `ports`
+lists are `listType=map` in the Kubernetes API, so apply merges them by key
+rather than replacing them: a mesh-injected sidecar container survives, where
+M1's setters truncated the container slice to a single element and would have
+fought an injector forever. Pod-template labels merge key by key for the same
+reason, so foreign labels on the template survive too. Neither narrowing is
+expressible any other way — apply has no way to say "and no other containers"
+about a built-in list-map.
+
+The Service's port list is the one list bosun claims **exclusively**, and it
+takes a second write to do it. Immediately before the apply — and only when the
+live list is not already a single entry carrying bosun's `{port, protocol}` — the
+reconciler issues a
+strategic-merge patch carrying `$patch: replace`, which is the one directive that
+says "this list is mine and nothing else belongs in it".
+
+Apply genuinely cannot do that alone, which is why the extra write earns its
+keep. Under server-side apply `spec.ports` is a list-map keyed on `{port,
+protocol}`, and a manager owns only the entries under keys it wrote. So when
+another manager changes the port *number* — a plain `kubectl edit`, an
+Update-operation manager — bosun's old key ceases to exist, and its next apply
+does not correct the drift: it *adds its port back* beside the edited one. The
+result is a two-port Service, and a multi-port Service requires a `name` on every
+port, so from that moment the API server rejects every reconcile forever with
+`spec.ports[0].name: Required value` — `Ready=False`, a Warning event per pass,
+and the Service stuck at the hand-edited port. `ForceOwnership` does not rescue
+it: force can only take fields it *conflicts* on, and an apply that replays the
+live list verbatim modifies nothing, so there is no conflict to force. Against an
+Update-operation manager, apply has no eviction path at any number of applies.
+
+Bosun's applied port is deliberately **unnamed**. With the list claimed
+exclusively a name buys no validity, and leaving it off makes the claim
+self-enforcing: a Service with two ports needs a name on *both*, and bosun's has
+none, so the API server rejects a foreign apply that tries to add a second port
+at the source rather than after the fact.
+
+Two things that claim does **not** cover, both consequences of the prune
+triggering on `{port, protocol}` alone. A `name` added to bosun's own port by
+another manager does not trigger it, and the apply cannot remove a field bosun
+never claimed — so the name is permanent, and the self-enforcement above is
+disarmed from that moment: a second port can then be added and is only corrected
+after the fact by the next prune, not rejected at the source. And because the
+prune replaces the list wholesale with an entry carrying no `nodePort`, firing it
+against a `type: NodePort` Service frees the allocated node port and the API
+server assigns a fresh one. Re-open both when bosun claims `Service.type`, or
+when it starts naming its port.
+
+One thing this leaves behind in `kubectl get svc -o yaml` looks like a symptom
+and is not. The prune patch goes out under the same field manager name as the
+apply, and structured-merge-diff keys managers by name *and* operation — so a
+second `managedFields` entry for `bosun-managedapp-controller` appears with
+`operation: Update` alongside the `Apply` one, and it is permanent. Expected.
+The alternative was a second cluster-global, effectively immutable identity
+bought for tidiness alone.
+
+The Deployment's `containers[].ports` list, by contrast, is **not** claimed
+exclusively: a container port changed by another manager is not corrected, and
+both entries persist. The asymmetry with Services is the point rather than an
+oversight. `ServicePort.Name` is optional *only* when a single port is defined,
+which is what makes a shared Service port list a permanent wedge —
+`ContainerPort.Name` is unconditionally optional, so a stray extra container port
+is a **valid** Deployment that keeps reconciling green, and bosun targets its
+Service's `targetPort` by port *number*, never by port name, so nothing bosun
+writes resolves through a container port name. The trigger to re-open it is named
+rather than left to judgement: the first consumer that resolves a container port
+— a named `targetPort`, a probe or a scraper referring to a port by name, or an
+HPA reading one.
 
 The loop is level-triggered rather than polled: `Owns()` watches the Deployment
 and the Service and maps their events back to the owner, which is the signal a
@@ -51,8 +140,9 @@ What is still absent is unchanged from M0 and still deliberate: no `Dockerfile`,
 no RBAC, no manager deployment config
 ([ADR-0001](docs/adr/0001-m0-api-only-no-controller.md)). The manager's run
 target is out-of-cluster, under the developer's own kubeconfig, so there is no
-in-cluster identity for a `Role` to grant. Server-side apply, finalizers and
-ordered teardown are M2's scope, not omissions.
+in-cluster identity for a `Role` to grant. Finalizers and ordered teardown were
+deliberately descoped from M2 — which claimed server-side apply alone — and
+remain M3 scope, not omissions.
 
 Behaviour is covered by stdlib `testing`
 ([ADR-0002](docs/adr/0002-stdlib-testing-no-ginkgo.md)). The parts with no
@@ -82,8 +172,7 @@ so the spec grows a field at the milestone that honours it, not before.
 | `cmd/` | present | manager binary: logging, scheme, controller registration, metrics and health probes |
 | `config/crd/` | present | generated CRD manifest + kustomize overlay applied by `make dev-install` |
 | `config/samples/` | present | one `ManagedApp` that exercises server-side defaulting |
-| `internal/controller/` | present | `ManagedApp` reconciler: owned Deployment/Service, Ready/Progressing conditions, events |
-| `internal/builders/` | *planned (M2)* | owned-object construction for server-side apply |
+| `internal/controller/` | present | `ManagedApp` reconciler: server-side apply of the owned Deployment/Service, Ready/Progressing conditions, events |
 | `cmd/bosunctl/` | *planned (M6+)* | operator CLI: scaffold, render/dry-run, stack status |
 
 Logging is `log/slog` bridged into logr rather than zap, so the JSON handler the
@@ -212,8 +301,8 @@ Milestone titles from PRD §8. Each milestone is one `/ship` cycle.
 |-----------|-------|
 | **M0** ✅ | `ManagedApp` API, kind dev env, CI with envtest, first ADRs |
 | **M1** ✅ | `ManagedApp` controller (Deployment/Service) with status conditions |
-| **M2** | Server-side apply, owner refs, finalizers, ordered teardown |
-| **M3** | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
+| **M2** ✅ | Server-side apply under a dedicated field manager, owner refs |
+| **M3** | Finalizers + ordered teardown; `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
 | **M4** | GitOps (ArgoCD app-of-apps) + secrets (External Secrets Operator) |
 | **M5** | Preview environments per PR + TTL garbage collection |
 | **M6** | Observability golden path (auto dashboards, SLO burn-rate alerts) |
