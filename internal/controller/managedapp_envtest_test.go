@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -57,11 +58,18 @@ import (
 // than on the string that reaches the cluster.
 const (
 	eventReasonCreated             = "Created"
+	eventReasonDeleted             = "Deleted"
 	eventReasonAvailable           = "Available"
 	eventReasonReconcileFailed     = "ReconcileFailed"
 	conditionReasonReconcileFailed = "ReconcileFailed"
 	conditionReasonAvailable       = "Available"
 )
+
+// managedAppFinalizer is restated for the same reason as the event reasons: what
+// the API server stores on the CR is a string, and it is the string — not the
+// controller's unexported constant — that decides whether a delete waits. A test
+// reading the constant would keep passing if the value on the object changed.
+const managedAppFinalizer = "platform.bosun.dev/managedapp-teardown"
 
 // Field manager names, restated for the same reason the event reasons above are:
 // what the API server records in .metadata.managedFields is a string, and a test
@@ -360,6 +368,30 @@ func createApp(
 	return app
 }
 
+// deleteApp deletes a ManagedApp and returns it as the API server still holds
+// it, so the caller can read the deletionTimestamp and the finalizers off the
+// object the delete produced rather than removed.
+//
+// The Get is not a convenience: while any finalizer remains the API server marks
+// the object instead of deleting it, so a DELETE that made the CR vanish is
+// itself the failure this helper reports — the finalizer was never there.
+func deleteApp(ctx context.Context, t *testing.T, namespace, name string) *platformv1alpha1.ManagedApp {
+	t.Helper()
+
+	stub := &platformv1alpha1.ManagedApp{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
+	if err := envtestClient(t).Delete(ctx, stub); err != nil {
+		t.Fatalf("delete ManagedApp %s/%s: %v", namespace, name, err)
+	}
+
+	var terminating platformv1alpha1.ManagedApp
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	if err := envtestClient(t).Get(ctx, key, &terminating); err != nil {
+		t.Fatalf("get ManagedApp %s/%s after deleting it: %v (a finalizer should have kept it visible)",
+			namespace, name, err)
+	}
+	return &terminating
+}
+
 // reconcileOnce drives a single pass and returns its error, so a test can
 // assert on both the successful and the failing shapes. It fails the test if
 // the reconciler ever asks for a timed requeue: a level-triggered controller
@@ -439,6 +471,28 @@ func getApp(ctx context.Context, t *testing.T, namespace, name string) *platform
 		t.Fatalf("get ManagedApp %s/%s: %v", namespace, name, err)
 	}
 	return &app
+}
+
+// appIsGone reports whether the API server has finished deleting a ManagedApp.
+// That is the user-visible statement that bosun's teardown completed: a CR whose
+// deletion was requested stays readable until the last finalizer comes off, so
+// its disappearance is the finalizer's removal seen from outside.
+//
+// Only NotFound counts as gone. Any other error is a broken test environment
+// rather than an answer, and returning true for it would turn every such failure
+// into a passing assertion.
+func appIsGone(ctx context.Context, t *testing.T, namespace, name string) bool {
+	t.Helper()
+
+	var app platformv1alpha1.ManagedApp
+	err := envtestClient(t).Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &app)
+	if err == nil {
+		return false
+	}
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("get ManagedApp %s/%s: %v", namespace, name, err)
+	}
+	return true
 }
 
 func int32Value(t *testing.T, p *int32, what string) int32 {
@@ -842,8 +896,8 @@ func TestReconcileIsIdempotent(t *testing.T) {
 	if counts.applies != 2 {
 		t.Fatalf("applies on the first Reconcile = %d, want 2 (Deployment and Service)", counts.applies)
 	}
-	if counts.mutations != 1 {
-		t.Fatalf("mutations on the first Reconcile = %d, want 1 (the status update)", counts.mutations)
+	if counts.mutations != 2 {
+		t.Fatalf("mutations on the first Reconcile = %d, want 2 (the finalizer add and the status update)", counts.mutations)
 	}
 	if !slices.Contains(*firstLogged, logOwnedObjectConverged) {
 		t.Fatalf("logged %v on the creating Reconcile, want a %q line: without one, "+
@@ -865,7 +919,10 @@ func TestReconcileIsIdempotent(t *testing.T) {
 		t.Errorf("applies on an unchanged Reconcile = %d, want 2 (both owned objects, unconditionally)", counts.applies)
 	}
 	if counts.mutations != 0 {
-		t.Errorf("Create/Update/Patch/status writes on an unchanged Reconcile = %d, want 0", counts.mutations)
+		t.Errorf("Create/Update/Patch/status writes on an unchanged Reconcile = %d, want 0 "+
+			"(this is also the regression proof for the finalizer's ContainsFinalizer guard: an "+
+			"unguarded Update would rewrite the CR every pass and feed the For() watch its own writes)",
+			counts.mutations)
 	}
 	// Stated separately from the line above because it is the assertion that fails
 	// the day someone makes the Service port prune unconditional: the prune costs
@@ -1666,9 +1723,10 @@ func TestReconcileReportsAServiceNameTheAPIServerRejects(t *testing.T) {
 	}
 }
 
-// A deleted ManagedApp is not an error and needs no requeue: the owner
-// references make the API server's garbage collector delete the children, which
-// is why this controller has no finalizer.
+// A ManagedApp the API server no longer holds is not an error and needs no
+// requeue, because teardown has already run: the finalizer is what kept the CR
+// readable until the Deployment and the Service were gone, so a Get that returns
+// NotFound is reporting a cleanup that finished, not one that was skipped.
 func TestReconcileIgnoresADeletedManagedApp(t *testing.T) {
 	ctx := t.Context()
 	c := envtestClient(t)
@@ -1686,6 +1744,617 @@ func TestReconcileIgnoresADeletedManagedApp(t *testing.T) {
 	}
 	if reasons := recordedReasons(t, recorder); len(reasons) != 0 {
 		t.Errorf("recorded events = %v, want none", reasons)
+	}
+}
+
+// The finalizer and teardown cases below all rest on one property of this
+// environment: envtest starts no kube-controller-manager, and therefore no
+// garbage collector. On a real cluster the owner references would reap the
+// Deployment and the Service whether or not bosun ever issued a DELETE, so their
+// absence would prove nothing. Here nothing else can remove them, which makes
+// "both children are NotFound afterwards" a statement about this controller's
+// own writes. Finalizer removal is an ordinary Update the API server honours, so
+// the CR's disappearance is observable for the same reason.
+
+// One pass has to leave a stored finalizer *and* both children: the finalizer
+// detour is not allowed to cost a reconcile, or every new ManagedApp would spend
+// one pass converging nothing.
+//
+// It deliberately claims no ordering. After a single pass the CR carries the
+// finalizer and both objects exist whichever way round the two steps ran, so
+// nothing in this body could tell them apart. The ordering — finalizer first, so
+// no owned object can outlive a CR that never waits for it — is pinned by
+// TestReconcileCreatesNoOwnedObjectsWhenTheManagedAppVanishesBeforeTheFinalizerLands,
+// whose applies == 0 is the only assertion in this suite that discriminates on it.
+func TestReconcileStoresTheFinalizerAndConvergesBothOwnedObjectsInOnePass(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// Read back from the API server rather than trusting the in-memory object the
+	// reconciler updated: the claim is that the finalizer was stored, and only a
+	// stored finalizer makes a delete wait.
+	stored := getApp(ctx, t, namespace, app.Name)
+	if !slices.Contains(stored.Finalizers, managedAppFinalizer) {
+		t.Errorf("ManagedApp finalizers = %v, want them to contain %q", stored.Finalizers, managedAppFinalizer)
+	}
+
+	// Both getters fail the test if the object is not there, so their bare calls
+	// are the assertion: the same pass that took the finalizer detour still
+	// converged everything it owns.
+	getDeployment(ctx, t, namespace, app.Name)
+	getService(ctx, t, namespace, app.Name)
+}
+
+// The milestone's central claim, end to end: deleting a ManagedApp removes the
+// two objects bosun created and only then lets the CR go.
+//
+// The assertion made *before* the second reconcile is the load-bearing one. It
+// is the only place the finalizer's blocking is visible at all: a CR that is
+// still readable, carrying a deletionTimestamp, is the API server saying it
+// accepted the delete and is waiting for someone. Without it the rest of this
+// test would also pass for a controller with no finalizer whatsoever, since the
+// children would then be deleted by the same reconcile for a CR that had already
+// vanished.
+func TestDeletingAManagedAppTearsDownItsOwnedObjectsAndRemovesTheFinalizer(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+	getDeployment(ctx, t, namespace, app.Name)
+	getService(ctx, t, namespace, app.Name)
+
+	// Drained so the Deleted events counted below are this test's teardown and not
+	// the creation's leftovers.
+	recordedReasons(t, recorder)
+
+	terminating := deleteApp(ctx, t, namespace, app.Name)
+	if terminating.DeletionTimestamp.IsZero() {
+		t.Fatalf("deletionTimestamp on the deleted ManagedApp = %v, want it set: "+
+			"the API server marks a finalized object instead of removing it", terminating.DeletionTimestamp)
+	}
+	if !slices.Contains(terminating.Finalizers, managedAppFinalizer) {
+		t.Fatalf("finalizers on the terminating ManagedApp = %v, want them to contain %q",
+			terminating.Finalizers, managedAppFinalizer)
+	}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("teardown Reconcile: %v", err)
+	}
+
+	for _, owned := range []struct {
+		kind string
+		obj  client.Object
+	}{
+		{"Deployment", &appsv1.Deployment{}},
+		{"Service", &corev1.Service{}},
+	} {
+		err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, owned.obj)
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("get %s after teardown: error = %v, want NotFound", owned.kind, err)
+		}
+	}
+
+	if !appIsGone(ctx, t, namespace, app.Name) {
+		t.Errorf("ManagedApp %s/%s is still present after teardown, want it gone: "+
+			"removing the last finalizer is what lets the API server finish the delete", namespace, app.Name)
+	}
+
+	// One per object removed. The events outlive the CR they describe, so they are
+	// the only record of the teardown an operator can still go and find.
+	reasons := recordedReasons(t, recorder)
+	var deleted int
+	for _, reason := range reasons {
+		if reason == corev1.EventTypeNormal+" "+eventReasonDeleted {
+			deleted++
+		}
+	}
+	if deleted != 2 {
+		t.Errorf("Deleted events = %d, want 2 (Deployment and Service); got %v", deleted, reasons)
+	}
+
+	// A teardown that worked says so and nothing else. The warning a rejected
+	// teardown emits has to be conditional on the failure, or every deleted
+	// ManagedApp would leave a Warning behind that outlives it in the namespace.
+	unwanted := corev1.EventTypeWarning + " " + eventReasonReconcileFailed
+	if containsReason(reasons, unwanted) {
+		t.Errorf("recorded events = %v, want no %q on a teardown that completed", reasons, unwanted)
+	}
+}
+
+// Teardown must survive being run against a cluster where it has nothing left to
+// do, because that is what a restart looks like. A manager killed after deleting
+// both objects but before removing the finalizer comes back to exactly this
+// state: a Terminating CR whose children are already gone. If the second attempt
+// treated NotFound as a failure it would return an error forever and the CR would
+// never be released.
+//
+// Silence is half the claim. A pass that deletes nothing must say nothing, or
+// every restart would announce a teardown that had already happened.
+func TestTeardownIsIdempotentWhenTheOwnedObjectsAreAlreadyGone(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+
+	// Deleted by hand, which is what stands in for the earlier teardown pass this
+	// one is resuming after.
+	objectMeta := metav1.ObjectMeta{Namespace: namespace, Name: app.Name}
+	if err := c.Delete(ctx, &appsv1.Deployment{ObjectMeta: objectMeta}); err != nil {
+		t.Fatalf("delete the owned Deployment by hand: %v", err)
+	}
+	if err := c.Delete(ctx, &corev1.Service{ObjectMeta: objectMeta}); err != nil {
+		t.Fatalf("delete the owned Service by hand: %v", err)
+	}
+	recordedReasons(t, recorder)
+
+	deleteApp(ctx, t, namespace, app.Name)
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("teardown Reconcile with nothing left to delete: %v", err)
+	}
+
+	if !appIsGone(ctx, t, namespace, app.Name) {
+		t.Errorf("ManagedApp %s/%s is still present, want it gone: a teardown with nothing to delete "+
+			"still has a finalizer to remove", namespace, app.Name)
+	}
+
+	reasons := recordedReasons(t, recorder)
+	for _, reason := range reasons {
+		if reason == corev1.EventTypeNormal+" "+eventReasonDeleted {
+			t.Errorf("recorded events = %v, want no %q: nothing was deleted on this pass",
+				reasons, corev1.EventTypeNormal+" "+eventReasonDeleted)
+			break
+		}
+	}
+}
+
+// staleManagedAppCache answers every ManagedApp read from a snapshot the caller
+// captured earlier, whatever the API server currently holds. It is the only way
+// to reach the two windows below from a test: both need the CR's *read* and the
+// CR's *existence* to disagree, and a reconcile whose own Get goes to the API
+// server can never see that — once the CR is gone the Get returns NotFound and
+// Reconcile is finished before the code under test runs.
+//
+// A real manager reads through an informer cache that lags every DELETE by a
+// few milliseconds, so this wrapper is not a contrivance: it is that lag, made
+// deterministic. Everything but ManagedApp passes through, because the writes
+// still have to reach the real API server — that is what produces the NotFound.
+type staleManagedAppCache struct {
+	client.Client
+
+	app *platformv1alpha1.ManagedApp
+}
+
+func (c staleManagedAppCache) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	if into, ok := obj.(*platformv1alpha1.ManagedApp); ok {
+		// Deep-copied so the reconciler's own mutations — RemoveFinalizer, the
+		// status it never writes here — cannot reach back into the snapshot and
+		// change what a later pass would read.
+		c.app.DeepCopyInto(into)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// conflictingManagedAppUpdate rejects every write to a ManagedApp with the 409
+// the API server returns when the stored resourceVersion has moved on. Only the
+// CR is affected: the owned objects still delete for real, so teardown reaches
+// the finalizer removal with nothing left owing.
+type conflictingManagedAppUpdate struct {
+	client.Client
+}
+
+func (c conflictingManagedAppUpdate) Update(
+	ctx context.Context,
+	obj client.Object,
+	opts ...client.UpdateOption,
+) error {
+	if app, ok := obj.(*platformv1alpha1.ManagedApp); ok {
+		return apierrors.NewConflict(
+			schema.GroupResource{Group: platformv1alpha1.GroupVersion.Group, Resource: "managedapps"},
+			app.Name,
+			fmt.Errorf("the object has been modified; please apply your changes to the latest version"))
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+// Two reconciles of the same terminating CR can be in flight at once — a delete
+// event and an owned object's delete event both enqueue it — and the second one
+// reads a cache that has not yet seen the CR disappear. It therefore enters
+// teardown for a CR that is already out of etcd, and its finalizer-removal
+// Update comes back NotFound. That is not a failure: the API server only drops a
+// deleting object once its *last* finalizer is off, so the NotFound is proof
+// bosun's finalizer is already gone, and this same pass's two deletes already
+// returned success-or-NotFound. Nothing is owed, and an error here would be
+// counted in controller_runtime_reconcile_errors_total for work that completed.
+//
+// The stale-cache seam is what makes this reachable at all. Simply reconciling
+// twice proves nothing: the second pass's own Get returns NotFound and
+// client.IgnoreNotFound ends the reconcile before teardown is ever entered.
+func TestTeardownDoesNotErrorWhenTheManagedAppIsAlreadyGone(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, counts := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+
+	// The snapshot the duplicate pass will read: a CR carrying the deletionTimestamp
+	// and the finalizer, exactly as an informer that missed the DELETE still holds it.
+	terminating := deleteApp(ctx, t, namespace, app.Name)
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("teardown Reconcile: %v", err)
+	}
+	if !appIsGone(ctx, t, namespace, app.Name) {
+		t.Fatalf("ManagedApp %s/%s is still present after teardown, want it gone: "+
+			"the duplicate pass below is only meaningful once the CR is out of etcd", namespace, app.Name)
+	}
+
+	// Drained and zeroed so everything asserted below belongs to the duplicate pass.
+	recordedReasons(t, recorder)
+	*counts = writeCounts{}
+
+	reconciler.Client = staleManagedAppCache{Client: reconciler.Client, app: terminating}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Errorf("duplicate teardown Reconcile error = %v, want nil: the CR is already gone, "+
+			"so its finalizer is already off and nothing is left to remove", err)
+	}
+
+	// The pass removed nothing, so it must have announced nothing: a Deleted event
+	// outlives the CR, and a second one would claim a teardown that never happened.
+	if reasons := recordedReasons(t, recorder); containsReason(reasons, corev1.EventTypeNormal+" "+eventReasonDeleted) {
+		t.Errorf("recorded events = %v, want no %q: this pass deleted nothing",
+			reasons, corev1.EventTypeNormal+" "+eventReasonDeleted)
+	}
+
+	// One write and one only — the finalizer-removal Update that came back
+	// NotFound. More would mean the pass converged something on a CR that is gone.
+	if counts.mutations != 1 {
+		t.Errorf("mutations during the duplicate teardown = %d, want 1 (the finalizer-removal Update)",
+			counts.mutations)
+	}
+}
+
+// The negative control for the test above. "NotFound is success" must not have
+// become "failure is success": a finalizer-removal Update that fails for any
+// other reason has to keep the finalizer on the CR and requeue, or bosun would
+// release a CR whose teardown it never finished.
+//
+// Conflict is the right rejection to test with, and deliberately not swallowed:
+// a 409 proves the CR is still in etcd, so the next pass re-Gets it and
+// converges from whatever it finds.
+func TestTeardownKeepsTheFinalizerWhenTheRemovalUpdateFails(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+
+	deleteApp(ctx, t, namespace, app.Name)
+
+	// Installed only now, so the finalizer this test needs on the CR was stored by
+	// an unobstructed pass.
+	reconciler.Client = conflictingManagedAppUpdate{Client: reconciler.Client}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err == nil {
+		t.Error("teardown Reconcile error = nil, want the rejected finalizer removal reported: " +
+			"a failed removal must requeue, not be treated as a completed teardown")
+	}
+
+	stored := getApp(ctx, t, namespace, app.Name)
+	if !slices.Contains(stored.Finalizers, managedAppFinalizer) {
+		t.Errorf("ManagedApp finalizers = %v, want them to still contain %q: the removal was rejected",
+			stored.Finalizers, managedAppFinalizer)
+	}
+}
+
+// rejectingOwnedDelete refuses to delete the owned Deployment the way an
+// admission webhook or a stuck quota does — with a Forbidden that will come back
+// identically for as long as the policy stands, which is what makes the CR wedge
+// in Terminating rather than fail once.
+//
+// The Deployment is always refused; the Service is opt-in, because one child
+// refused and both children refused prove different things. With one, the other
+// child's Deleted event is evidence the seam bites where it is aimed; with both,
+// tearDown returns an errors.Join and the message reaching the recorder is the
+// only place a newline can appear.
+type rejectingOwnedDelete struct {
+	client.Client
+
+	rejectService bool
+}
+
+func (c rejectingOwnedDelete) Delete(
+	ctx context.Context,
+	obj client.Object,
+	opts ...client.DeleteOption,
+) error {
+	switch owned := obj.(type) {
+	case *appsv1.Deployment:
+		return apierrors.NewForbidden(
+			schema.GroupResource{Group: appsv1.GroupName, Resource: "deployments"},
+			owned.Name,
+			fmt.Errorf("denied by policy"))
+	case *corev1.Service:
+		if c.rejectService {
+			return apierrors.NewForbidden(
+				schema.GroupResource{Resource: "services"},
+				owned.Name,
+				fmt.Errorf("denied by policy"))
+		}
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// A teardown that cannot finish leaves the CR in Terminating indefinitely, and
+// the manager's stderr is not where the person holding kubectl on that namespace
+// can read why. The event is: it is an object in the namespace, attached to a CR
+// that is on its way out, which is the whole reason it has to be written to the
+// API server rather than logged.
+//
+// The last two assertions are what separate this from the wrong fix. A
+// reconciler that emitted the warning and then returned nil — treating the
+// announcement as the handling — would leave a Deployment running with no CR to
+// name it, and the finalizer already off, so nothing would ever try again.
+func TestTeardownReportsAWarningWhenAnOwnedDeleteIsRejected(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+
+	deleteApp(ctx, t, namespace, app.Name)
+
+	// Drained so the events asserted below are the teardown's, and the wrapper is
+	// installed only now so the finalizer this test needs was stored by an
+	// unobstructed pass.
+	recordedReasons(t, recorder)
+	reconciler.Client = rejectingOwnedDelete{Client: reconciler.Client}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err == nil {
+		t.Error("teardown Reconcile error = nil, want the rejected Deployment delete surfaced for backoff")
+	}
+
+	want := corev1.EventTypeWarning + " " + eventReasonReconcileFailed
+	if reasons := recordedReasons(t, recorder); !containsReason(reasons, want) {
+		t.Errorf("recorded events = %v, want one %q: a wedged teardown has to say so on the object", reasons, want)
+	}
+
+	stored := getApp(ctx, t, namespace, app.Name)
+	if !slices.Contains(stored.Finalizers, managedAppFinalizer) {
+		t.Errorf("ManagedApp finalizers = %v, want them to still contain %q: the Deployment is still there",
+			stored.Finalizers, managedAppFinalizer)
+	}
+}
+
+// Both children refused is the one shape that produces a multi-line error:
+// tearDown joins the two delete failures, and errors.Join's Error() separates
+// them with a newline. `kubectl describe` renders events in a table, one row per
+// event, so a newline in the message breaks the table apart at exactly the
+// moment an operator is reading it to find out why a CR will not go away.
+//
+// The assertion is on the message rather than the reason on purpose: the reason
+// is already covered by the single-child case above, and it would keep passing
+// with the flattening removed.
+func TestTeardownReportsASingleLineWarningWhenBothOwnedDeletesAreRejected(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+
+	deleteApp(ctx, t, namespace, app.Name)
+
+	// Drained so the message read below is this pass's, and installed only now so
+	// both children exist to be refused.
+	recordedReasons(t, recorder)
+	reconciler.Client = rejectingOwnedDelete{Client: reconciler.Client, rejectService: true}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err == nil {
+		t.Fatal("teardown Reconcile error = nil, want both rejected deletes surfaced for backoff")
+	}
+
+	// Read raw rather than through recordedReasons, which keeps only the type and
+	// the reason — the message is the whole claim here.
+	var warning string
+	select {
+	case warning = <-recorder.Events:
+	default:
+		t.Fatal("no event recorded, want a Warning naming both rejected deletes")
+	}
+
+	if strings.Contains(warning, "\n") {
+		t.Errorf("recorded event = %q, want no newline: kubectl describe renders events one per row", warning)
+	}
+	if !strings.Contains(warning, "; ") {
+		t.Errorf("recorded event = %q, want the two joined delete failures separated by %q", warning, "; ")
+	}
+}
+
+// ensureFinalizer has the same window as teardown's removal, in the other
+// direction: the CR is live at Get time, not necessarily at Update time. Delete
+// a brand-new ManagedApp before its first reconcile lands and the API server
+// removes it immediately — there is no finalizer yet to hold it — so the add
+// comes back NotFound.
+//
+// Dropping that error is only half the fix, and the half this test is not about.
+// The pass must also *stop*: converging on would apply a Deployment and a Service
+// owned by a UID that no longer exists, and envtest's API server accepts both
+// happily. With no garbage collector running here, nothing would ever remove
+// them — which is exactly what an orphaned owner reference means on a real
+// cluster too, once the UID it names is gone.
+func TestReconcileCreatesNoOwnedObjectsWhenTheManagedAppVanishesBeforeTheFinalizerLands(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, counts := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+
+	// Captured before the delete: a CR with no deletionTimestamp and no finalizer,
+	// which is what an informer that has not seen the DELETE still serves.
+	live := app.DeepCopy()
+	if err := c.Delete(ctx, &platformv1alpha1.ManagedApp{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: app.Name},
+	}); err != nil {
+		t.Fatalf("delete the ManagedApp before its first reconcile: %v", err)
+	}
+	if !appIsGone(ctx, t, namespace, app.Name) {
+		t.Fatalf("ManagedApp %s/%s survived the delete, want it gone: "+
+			"nothing has put a finalizer on it yet", namespace, app.Name)
+	}
+
+	reconciler.Client = staleManagedAppCache{Client: reconciler.Client, app: live}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Errorf("Reconcile error = %v, want nil: a CR that no longer exists needs no finalizer", err)
+	}
+
+	if counts.applies != 0 {
+		t.Errorf("applies = %d, want 0: the pass must return once the finalizer cannot be stored",
+			counts.applies)
+	}
+	for _, owned := range []struct {
+		kind string
+		obj  client.Object
+	}{
+		{"Deployment", &appsv1.Deployment{}},
+		{"Service", &corev1.Service{}},
+	} {
+		err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, owned.obj)
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("get %s: error = %v, want NotFound: it would be owned by a UID that no longer exists",
+				owned.kind, err)
+		}
+	}
+
+	// Nothing failed here, so nothing may be announced as a failure: the warning
+	// the sibling tests demand belongs to the errors this branch swallows on
+	// purpose, and an unconditional emission would attach one to every CR that was
+	// simply deleted early.
+	unwanted := corev1.EventTypeWarning + " " + eventReasonReconcileFailed
+	if reasons := recordedReasons(t, recorder); containsReason(reasons, unwanted) {
+		t.Errorf("recorded events = %v, want no %q: a vanished CR is not a failure", reasons, unwanted)
+	}
+}
+
+// The warning above is worth nothing if it only reaches the recorder when the
+// finalizer write is swallowed anyway. Every other rejection has to be both
+// returned and announced — and the pass must still stop, which is what makes the
+// missing Deployment an assertion rather than a side note.
+//
+// Conflict is the rejection to use: it is what the API server really returns
+// when the cached CR has moved on, and it is the one case the existing
+// swallow-NotFound branch must not cover.
+func TestReconcileReportsAWarningWhenTheFinalizerCannotBeAdded(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+
+	// Installed before the first pass, so the finalizer is never stored at all and
+	// the very first Update ensureFinalizer issues is the one that is rejected.
+	reconciler.Client = conflictingManagedAppUpdate{Client: reconciler.Client}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err == nil {
+		t.Error("Reconcile error = nil, want the rejected finalizer write surfaced for backoff")
+	}
+
+	want := corev1.EventTypeWarning + " " + eventReasonReconcileFailed
+	if reasons := recordedReasons(t, recorder); !containsReason(reasons, want) {
+		t.Errorf("recorded events = %v, want one %q", reasons, want)
+	}
+
+	err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, &appsv1.Deployment{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("get Deployment: error = %v, want NotFound: no finalizer means nothing may be created yet", err)
+	}
+}
+
+// The regression this pins is an ordering defect, and it is invisible in the end
+// state. Put the deletion branch *after* ensureOwnedObjects and a terminating
+// pass re-applies the Deployment and the Service and then deletes them again: the
+// cluster afterwards is byte-identical, the test above stays green, and the
+// controller is writing to a CR the API server is only holding open for it.
+//
+// So the observable has to be the write, not the absence. A terminating pass
+// issues no apply at all, and the applies counter is the only thing that can say
+// so — which is why this is a separate test rather than another assertion on the
+// teardown above.
+func TestReconcileDoesNotRecreateOwnedObjectsWhileTerminating(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, counts := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("creating Reconcile: %v", err)
+	}
+
+	// Snapshotted rather than assumed to be 2: what this test claims is that the
+	// terminating pass adds none, whatever the converging one cost.
+	before := counts.applies
+
+	deleteApp(ctx, t, namespace, app.Name)
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("teardown Reconcile: %v", err)
+	}
+
+	if counts.applies != before {
+		t.Errorf("applies during the terminating Reconcile = %d, want %d (a terminating CR is never re-applied)",
+			counts.applies-before, 0)
+	}
+
+	// The cheap corroboration: whatever the pass wrote, the Deployment is not
+	// there when it ends.
+	var dep appsv1.Deployment
+	err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, &dep)
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("get Deployment after the terminating Reconcile: error = %v, want NotFound", err)
 	}
 }
 

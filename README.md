@@ -12,15 +12,16 @@ observable reality. Written in Go.*
 
 ## Status
 
-**M1 (controller + status) and M2 (server-side apply) complete — a `ManagedApp`
-now runs something.**
+**M1 (controller + status), M2 (server-side apply) and M3a (finalizer +
+teardown) complete — a `ManagedApp` now runs something, and cleans up after
+itself when deleted.**
 Applying one produces a Deployment and a Service the operator owns, and the CR
 reports back what became of them: `observedGeneration` plus `Ready` and
 `Progressing` conditions on the status subresource (PRD F4), with Events on the
 transitions worth reading in `kubectl describe` — `Created` per owned object,
 `Available` whenever it reaches its desired replicas, `ReconcileFailed` when a
-write does not land. The `Port` spec field arrived with them, since a
-Service has to publish something.
+write does not land, and `Deleted` per owned object during teardown. The `Port`
+spec field arrived with them, since a Service has to publish something.
 
 What "owns" means here is per-field, and narrower than it sounds. Every write to
 an owned object is a server-side apply under the field manager
@@ -124,9 +125,14 @@ HPA reading one.
 The loop is level-triggered rather than polled: `Owns()` watches the Deployment
 and the Service and maps their events back to the owner, which is the signal a
 `RequeueAfter` would otherwise be guessing at, so the controller never asks for a
-timed requeue. Nor does it take a finalizer — owner references let the API
-server's garbage collector remove the owned objects, and a deletion hook that
-duplicates the platform's own cleanup is a hook that can only fail.
+timed requeue. Deletion is the one place it does not simply watch and converge:
+the CR carries a `platform.bosun.dev/managedapp-teardown` finalizer, so a delete
+blocks until bosun has torn the owned objects down itself. Owner references
+would already have the garbage collector remove them, and the explicit deletes
+duplicate that on purpose — the duplication is what makes teardown observable
+(a log line and a `Deleted` event per object, which outlive the CR) and it is
+the seam a future stack-level resource needs in order to tear its members down
+in a chosen order.
 
 `Degraded`, listed in PRD F4 alongside `Ready` and `Progressing`, did not ship.
 It is a statement about the *workload* — the rollout is not merely slow, it is
@@ -140,9 +146,14 @@ What is still absent is unchanged from M0 and still deliberate: no `Dockerfile`,
 no RBAC, no manager deployment config
 ([ADR-0001](docs/adr/0001-m0-api-only-no-controller.md)). The manager's run
 target is out-of-cluster, under the developer's own kubeconfig, so there is no
-in-cluster identity for a `Role` to grant. Finalizers and ordered teardown were
-deliberately descoped from M2 — which claimed server-side apply alone — and
-remain M3 scope, not omissions.
+in-cluster identity for a `Role` to grant. Finalizers were deliberately
+descoped from M2 — which claimed server-side apply alone — and landed in M3a:
+deleting a `ManagedApp` now blocks on bosun's own finalizer while it tears down
+the Deployment and Service explicitly, instead of leaving both to the API
+server's garbage collector. No teardown *ordering* is claimed, and none is
+needed: a Service selects Pods by label, so there is no reference relationship
+between the two. Ordering becomes a real question only in M3b, where a
+`PaymentStack` composes resources that genuinely depend on one another.
 
 Behaviour is covered by stdlib `testing`
 ([ADR-0002](docs/adr/0002-stdlib-testing-no-ginkgo.md)). The parts with no
@@ -202,6 +213,20 @@ make dev-install
 make dev-run
 ```
 
+Before step 3, check that no earlier manager is still holding the ports — **by
+port, not by name**:
+
+```bash
+ss -ltnp | grep -E ':8080|:8081'        # should print nothing; kill by PID if it does
+```
+
+`make dev-run` is `go run ./cmd`, which compiles to a binary under
+`~/.cache/go-build/` and execs it, so a name-based check like `pgrep -af exe/cmd`
+misses the orphan and `pkill -f 'go run ./cmd'` kills only the wrapper while the
+compiled child keeps the ports. A survivor looks exactly like a working manager
+and will happily reconcile against the code you just changed away from — this
+repo has been bitten by it twice.
+
 With the manager running, from a second shell:
 
 ```bash
@@ -226,14 +251,22 @@ kubectl describe managedapp managedapp-sample   # conditions + Created/Available
 # 9. Level-triggered, not one-shot: delete an owned object and it is rebuilt.
 kubectl delete deploy managedapp-sample
 kubectl get deploy managedapp-sample            # recreated by the next reconcile
+
+# 9b. Teardown: the delete blocks on bosun's finalizer, not on the GC.
+kubectl get managedapp managedapp-sample -o jsonpath='{.metadata.finalizers}'
+kubectl delete managedapp managedapp-sample     # returns once teardown completes
+kubectl get managedapp,deploy,svc               # CR and both owned objects gone
+kubectl get events --field-selector reason=Deleted
 ```
 
 Step 6 is where the API's own behaviour is visible: the object is accepted and
 `replicas` comes back defaulted to `1` even though the sample omits it. An empty
 `image`, a negative `replicas` or a port outside 1-65535 is rejected by the API
 server, not by the operator. Steps 7-9 are the operator's half — the Deployment
-and Service carry an owner reference back to the CR, which is also why deleting
-the `ManagedApp` takes them with it, with no finalizer involved.
+and Service carry an owner reference back to the CR, which is the backstop that
+would take them with it. Step 9b is the mechanism that actually runs: bosun's
+finalizer holds the delete open while the controller removes both objects
+itself, so the teardown is something you can watch rather than infer.
 
 ```bash
 # 10. Tear the cluster down.
@@ -302,7 +335,8 @@ Milestone titles from PRD §8. Each milestone is one `/ship` cycle.
 | **M0** ✅ | `ManagedApp` API, kind dev env, CI with envtest, first ADRs |
 | **M1** ✅ | `ManagedApp` controller (Deployment/Service) with status conditions |
 | **M2** ✅ | Server-side apply under a dedicated field manager, owner refs |
-| **M3** | Finalizers + ordered teardown; `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
+| **M3a** ✅ | Finalizer on `ManagedApp` + explicit single-pass teardown of its owned Deployment/Service |
+| **M3b** | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
 | **M4** | GitOps (ArgoCD app-of-apps) + secrets (External Secrets Operator) |
 | **M5** | Preview environments per PR + TTL garbage collection |
 | **M6** | Observability golden path (auto dashboards, SLO burn-rate alerts) |

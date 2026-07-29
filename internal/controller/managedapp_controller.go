@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	platformv1alpha1 "github.com/dz3ka/bosun/api/v1alpha1"
@@ -32,11 +34,58 @@ import (
 // rejects an apply that names no field manager.
 const fieldManager = "bosun-managedapp-controller"
 
+// managedAppFinalizer is what makes a delete wait for bosun. The API server
+// refuses to remove an object while any finalizer remains on it, so the CR sits
+// in Terminating until tearDown takes this string off — which means the CR
+// disappearing is itself the statement that bosun's cleanup completed.
+//
+// Owner references would eventually collect the same two objects without it,
+// but only eventually and only invisibly: the garbage collector runs on its own
+// schedule, reports nothing, and there is no moment at which an operator can say
+// the app is gone. It is also the seam every later ordered teardown hangs off.
+//
+// The domain prefix is required, not decorative: the API server validates a
+// finalizer as a qualified name, and an unqualified one is rejected outright.
+// Renaming it later strands the old string on every existing CR, where nothing
+// will ever remove it — treat it as immutable, exactly like fieldManager.
+const managedAppFinalizer = "platform.bosun.dev/managedapp-teardown"
+
 // reasonCreated is an event reason only: no condition ever carries it, because
-// "was created once" is history, and a condition reports current state. The
-// other two event reasons are the condition reasons in managedapp_objects.go —
-// Available and ReconcileFailed say the same thing in both vocabularies.
+// "was created once" is history, and a condition reports current state. Two of
+// the other three event reasons are the condition reasons in
+// managedapp_objects.go — Available and ReconcileFailed say the same thing in
+// both vocabularies.
+//
+// ReconcileFailed is also emitted on the two exits that write no status at all,
+// and therefore no condition: the deleting exit and the one where the finalizer
+// cannot be stored. That is not a contradiction of the pairing above but the
+// point of it — the event is the same statement in the vocabulary that still
+// works when there is no object left to carry a condition. It stays one reason
+// rather than a teardown-specific second one, because the message already names
+// the write that failed, and splitting it would split an operator's
+// `--field-selector reason=` with no condition counterpart to justify the split.
 const reasonCreated = "Created"
+
+// reasonDeleted is reasonCreated's bookend, and the only record of a teardown
+// that outlives the CR: the log line goes to the manager's stderr, but the event
+// is an object in the namespace that an operator can still find afterwards.
+//
+// Emitting it does not contradict the refusal to emit an Updated event further
+// down. That refusal rests on unboundedness — drift correction can fight another
+// writer forever, so an event per round is a stream with no end. Teardown fires
+// at most once per owned object in a CR's whole lifetime.
+//
+// The unboundedness rule carves out failure paths generally, which is why the
+// Warning this controller emits for a rejected write is not held to it. An event
+// on a *success* path is unbounded because a successful pass resets the rate
+// limiter, so it repeats at whatever cadence the foreign writer sets. A failing
+// pass returns an error, so it repeats at the workqueue's exponential backoff
+// instead — controller-runtime's default limiter settles at roughly one attempt
+// every sixteen minutes — and client-go's EventCorrelator collapses the repeats
+// into a single Event object with a rising count, which `kubectl describe` shows
+// as one line. Read the rule as "success-path events must be bounded by
+// something other than the workqueue", not as "at most twice per CR".
+const reasonDeleted = "Deleted"
 
 // ManagedAppReconciler converges a ManagedApp into the Deployment and Service
 // that run it.
@@ -59,19 +108,80 @@ type ManagedAppReconciler struct {
 }
 
 // Reconcile drives one ManagedApp towards its desired state and records what it
-// observed. It has exactly one status write and one exit so that the object's
-// status can never be half-applied, and it never asks for a timed requeue: the
-// Owns() watches below fire when an owned object's status changes, which is the
-// same signal a poll would be waiting for, without the traffic.
+// observed — or, once the object is being deleted, tears down what bosun owns
+// and lets it go.
+//
+// There are two exits, and which one runs is decided before anything else
+// happens. The converging exit makes exactly one status write, so the object's
+// status can never be half-applied. The deleting exit makes none at all, on
+// purpose: a status written to an object the API server is about to remove is a
+// write no reader will ever see, and it would race the removal for nothing.
+//
+// Three write idioms meet here as a result. Owned objects are server-side
+// applied; the CR's status is a Status().Update; the finalizer is a plain Update
+// — the only write bosun ever makes to a ManagedApp's own metadata, and the only
+// one that can move the CR's resourceVersion outside a status change.
+//
+// It never asks for a timed requeue: the Owns() watches below fire when an owned
+// object's status changes, which is the same signal a poll would be waiting for,
+// without the traffic.
 func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	var app platformv1alpha1.ManagedApp
 	if err := r.Get(ctx, req.NamespacedName, &app); err != nil {
-		// A deleted ManagedApp needs no cleanup, and therefore no finalizer: the
-		// owner references on the Deployment and Service make the API server's
-		// garbage collector remove them.
+		// A ManagedApp the API server no longer holds needs nothing, because
+		// teardown has already run: the finalizer below is what let it reach this
+		// state, so by the time a Get returns NotFound the Deployment and the
+		// Service are gone and bosun said so. The owner references on both objects
+		// still make the API server's garbage collector remove them, which is the
+		// backstop if the finalizer is ever stripped by hand — but they are no
+		// longer the mechanism this controller relies on.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Order is load-bearing. Teardown has to be tested before anything converges,
+	// or a CR that is already Terminating gets its Deployment and Service applied
+	// straight back — the API server would accept both, and the objects would
+	// outlive the pass that was supposed to remove them.
+	if !app.DeletionTimestamp.IsZero() {
+		err := r.tearDown(ctx, &app)
+		if err != nil {
+			// The one funnel for every error tearDown can return, the
+			// finalizer-removal failure included, so a wedged teardown emits exactly
+			// one event per pass. The deleting exit writes no status and therefore no
+			// condition, which makes this event the only thing an operator holding
+			// kubectl can read: the CR sits in Terminating with nothing on it saying
+			// why, and the manager's stderr is not theirs to read.
+			//
+			// Newlines are flattened because tearDown's error can be an errors.Join
+			// of both child deletes, and Error() joins with "\n" — which breaks the
+			// Events table in `kubectl describe`, in precisely the two-children-
+			// rejected case this event exists to report.
+			r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed,
+				strings.ReplaceAll(err.Error(), "\n", "; "))
+		}
+		return ctrl.Result{}, err
+	}
+	// A CR that was deleted between the Get above and the finalizer write is gone
+	// for good — with no finalizer on it yet, the API server removed it outright —
+	// so there is nothing left to hold and nothing to report. The early return is
+	// the load-bearing half: swallowing the error inside ensureFinalizer would let
+	// this pass fall through and apply a Deployment and a Service owned by a UID
+	// that no longer exists, which nothing but a hand deletion would ever collect.
+	if err := r.ensureFinalizer(ctx, &app); err != nil {
+		// Every other rejection is a pass that converged nothing and will be retried,
+		// which is the same fact the deletion branch above announces — and it is
+		// announced here for the same reason: this exit returns before the status
+		// block, so no condition is written either. A vanished CR stays silent, since
+		// it is not a failure to report.
+		err = client.IgnoreNotFound(err)
+		if err != nil {
+			// Never an errors.Join, so no flattening: ensureFinalizer returns one
+			// wrapped error or nothing, exactly like ensureOwnedObjects below.
+			r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed, err.Error())
+		}
+		return ctrl.Result{}, err
 	}
 
 	dep, ensureErr := r.ensureOwnedObjects(ctx, &app)
@@ -125,6 +235,118 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// can fail in one pass, and dropping either would hide it from the metric
 	// and from the logs controller-runtime writes for a returned error.
 	return ctrl.Result{}, errors.Join(ensureErr, statusErr)
+}
+
+// ensureFinalizer puts managedAppFinalizer on the ManagedApp if it is not there
+// already, so that a later delete waits for tearDown instead of racing it.
+//
+// The ContainsFinalizer guard is a correctness guard, not an optimisation, for
+// the same reason the status write further down is conditional: an Update issued
+// on every pass bumps the CR's resourceVersion, which wakes the For() watch,
+// which reconciles again — a loop fed by nothing but itself. In the steady state
+// this function reads one in-memory slice and writes nothing.
+//
+// The write is a plain Update rather than an apply because metadata.finalizers
+// is a list of strings with no merge key: server-side apply would have bosun
+// claim the whole list, and a second controller's finalizer would then be
+// something bosun's next apply removes. Update against the object the cache just
+// handed us keeps the list additive, and a stale resourceVersion is a conflict
+// the rate limiter retries rather than a finalizer silently dropped.
+func (r *ManagedAppReconciler) ensureFinalizer(ctx context.Context, app *platformv1alpha1.ManagedApp) error {
+	if controllerutil.ContainsFinalizer(app, managedAppFinalizer) {
+		return nil
+	}
+
+	controllerutil.AddFinalizer(app, managedAppFinalizer)
+	if err := r.Update(ctx, app); err != nil {
+		return fmt.Errorf("add finalizer to ManagedApp %s: %w", client.ObjectKeyFromObject(app), err)
+	}
+	return nil
+}
+
+// tearDown removes the Deployment and the Service, then takes bosun's finalizer
+// off so the API server can finish deleting the ManagedApp.
+//
+// One pass, with nothing to wait for. Neither owned kind carries a finalizer of
+// its own and bosun never requests foreground propagation, so an accepted DELETE
+// means the object is already out of etcd — there is no interval to poll
+// through. A two-pass "delete, then wait until they are gone" protocol was
+// rejected for exactly that reason: with no RequeueAfter anywhere in this
+// controller, the only thing that could wake the second pass is the owned
+// object's own Delete watch event, and a single missed event would wedge the CR
+// in Terminating behind a finalizer nothing would ever remove again.
+//
+// NotFound is success, and that is what makes this safe to run twice: a pass
+// that deleted both objects and then failed to update the CR leaves the next
+// pass — or the next process, after a restart — with nothing to delete and a
+// finalizer still to remove, which is precisely the path below.
+func (r *ManagedAppReconciler) tearDown(ctx context.Context, app *platformv1alpha1.ManagedApp) error {
+	log := logf.FromContext(ctx)
+	key := client.ObjectKeyFromObject(app)
+
+	// Both owned objects take the CR's own name and namespace (see
+	// ensureOwnedObjects), so a stub carrying nothing but the ObjectMeta is a
+	// complete DELETE request. Reading them first would only tell us whether the
+	// request is a no-op, which is what NotFound already says.
+	objectMeta := metav1.ObjectMeta{Name: app.Name, Namespace: app.Namespace}
+
+	deleteOwned := func(kind string, obj client.Object) error {
+		err := r.Delete(ctx, obj)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("delete %s %s: %w", kind, key, err)
+		}
+
+		// Narrated only on the pass that actually removed something, so a repeat
+		// pass stays as quiet as a converged reconcile does.
+		log.Info("Owned object deleted", "kind", kind, "name", app.Name)
+		r.Recorder.Eventf(app, corev1.EventTypeNormal, reasonDeleted, "Deleted %s %s", kind, app.Name)
+		return nil
+	}
+
+	// errors.Join over both calls rather than returning on the first failure:
+	// both arguments are evaluated before the join, so a Deployment that will not
+	// delete cannot stop the Service from being tried, nor hide its error.
+	if err := errors.Join(
+		deleteOwned("Deployment", &appsv1.Deployment{ObjectMeta: objectMeta}),
+		deleteOwned("Service", &corev1.Service{ObjectMeta: objectMeta}),
+	); err != nil {
+		// The finalizer stays on, which is the whole point of having one: the CR
+		// remains visible in Terminating and the rate limiter requeues. Removing
+		// it here would let the CR vanish while an object bosun promised to remove
+		// is still running, leaving only the garbage collector — asynchronous and
+		// silent — to finish the job the finalizer exists to make observable.
+		return err
+	}
+
+	controllerutil.RemoveFinalizer(app, managedAppFinalizer)
+	if err := r.Update(ctx, app); err != nil {
+		// NotFound is success here, for the same reason it is on the deletes above.
+		// The API server only drops a deleting object once its *last* finalizer is
+		// off, so a CR that is no longer there is proof bosun's finalizer is already
+		// gone — removed by an earlier pass whose cache this one lagged behind. The
+		// two deletes in this very pass returned success-or-NotFound, so nothing is
+		// owed, and an error would be counted against a teardown that completed.
+		//
+		// Classified on the raw error, before any wrapping, and returned before the
+		// log line: this pass changed nothing, and only the pass that changes
+		// something narrates.
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+
+		// Every other rejection stays an error, Conflict included. A 409 says the CR
+		// is still in etcd, so the next pass re-reads it and converges from whatever
+		// it finds — with a fresh resourceVersion, or with the finalizer already off
+		// and a foreign one still holding the CR, in which case RemoveFinalizer is a
+		// no-op and the write is harmless.
+		return fmt.Errorf("remove finalizer from ManagedApp %s: %w", key, err)
+	}
+
+	log.Info("ManagedApp teardown complete")
+	return nil
 }
 
 // ensureOwnedObjects converges the Deployment and the Service, and returns the
@@ -342,6 +564,14 @@ func (r *ManagedAppReconciler) cachedResourceVersion(
 // correction can fight another writer indefinitely, and an event per round of
 // that fight is an unbounded stream. The log line carries the same fact without
 // landing in `kubectl describe` forever.
+//
+// That is a claim about *success* paths only, and the ReconcileFailed warnings
+// elsewhere in this file are not exceptions to it. This one is unbounded
+// precisely because each round succeeds: the rate limiter forgets the key, so
+// the next round comes as fast as the other writer writes. A failure path is
+// bounded by the workqueue's exponential backoff and collapsed further by the
+// recorder's EventCorrelator, so the same shape costs one Event object with a
+// rising count rather than a stream.
 func (r *ManagedAppReconciler) recordOwnedObjectChange(
 	ctx context.Context,
 	app *platformv1alpha1.ManagedApp,
