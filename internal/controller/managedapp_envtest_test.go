@@ -135,7 +135,13 @@ func run(m *testing.M) int {
 	ctrl.SetLogger(logr.Discard())
 
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			// Third-party schemas bosun writes but does not own. See the provenance
+			// headers in that directory; no CloudNativePG or Redpanda operator runs
+			// here, only their CRDs, so the API server validates bosun's writes.
+			filepath.Join("..", "..", "config", "crd", "vendor"),
+		},
 		ErrorIfCRDPathMissing: true,
 	}
 	cfg, err := env.Start()

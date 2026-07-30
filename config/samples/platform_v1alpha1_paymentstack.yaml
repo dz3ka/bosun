@@ -1,0 +1,38 @@
+apiVersion: platform.bosun.dev/v1alpha1
+kind: PaymentStack
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: paymentstack-sample
+spec:
+  apps:
+    # name is what makes each application stable: the operator matches what it
+    # already created by name, so swapping these two entries around is a no-op
+    # rather than a rename of both.
+    - name: checkout
+      image: nginx:1.27-alpine
+      replicas: 2
+      # port is defaulted to 8080, and this image serves on 80, so leaving it
+      # out here would build the Deployment and Service around a port nothing
+      # listens on.
+      port: 80
+    - name: ledger
+      image: nginx:1.27-alpine
+      # replicas and port are omitted on purpose: a read-back of this object
+      # shows the API server filling in 1 and 8080. Side by side with checkout
+      # above, that is the whole defaulting story in one sample — and 8080 is
+      # wrong for this image, which is exactly why the field exists.
+  database:
+    instances: 2
+    storageSize: 2Gi
+  messaging:
+    # clusterRef names an existing Redpanda cluster in this namespace. The topic
+    # API requires it, so there is no default: a topic with nowhere to live is
+    # rejected rather than guessed at.
+    clusterRef: payments
+    topics:
+      - name: payment.authorized
+        partitions: 3
+        # replicationFactor is omitted: it defaults to 1, which is what a
+        # single-broker development cluster can actually satisfy.
+      - name: payment.settled

@@ -1,6 +1,6 @@
 # ADR-0016: Teardown is a single pass, gated by a finalizer
 
-- **Status:** Accepted
+- **Status:** Accepted · Superseded for `PaymentStack` by [ADR-0026](0026-two-phase-ordered-teardown-for-paymentstack.md) (the re-open trigger below fired); unchanged for `ManagedApp`
 - **Date:** 2026-07-29
 - **Deciders:** Bogdan Dzekic
 

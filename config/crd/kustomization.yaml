@@ -1,4 +1,12 @@
 # CRD overlay applied by `make dev-install`. It is self-contained: M0 has no
 # conversion webhook, so there is nothing to patch a service name into.
+#
+# config/crd/vendor/ is deliberately NOT listed here. Those are pinned copies of
+# third-party CRDs (CloudNativePG, Redpanda) kept so envtest can validate the
+# objects this operator creates without their operators running. Listing them
+# would make `make dev-install` apply a stale copy of someone else's CRD over
+# the real operator's on a live cluster — a silent downgrade of a resource this
+# repo does not own.
 resources:
 - bases/platform.bosun.dev_managedapps.yaml
+- bases/platform.bosun.dev_paymentstacks.yaml

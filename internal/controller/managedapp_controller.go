@@ -208,9 +208,12 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// Skipping the write when nothing changed is a correctness guard, not an
-	// optimisation: every Status().Update bumps the resourceVersion, which wakes
-	// this controller's own watch, which reconciles again — a loop fed by
-	// nothing but itself.
+	// optimisation. A Status().Update whose object is byte-identical to the
+	// stored one is collapsed by the API server, so it does not bump the
+	// resourceVersion and wakes nobody — but any that does land bumps it, which
+	// wakes this controller's own watch, which reconciles again. The guard is
+	// what keeps that off the table for a status a mutating webhook or a stale
+	// cache read could make differ, and it saves a request per pass regardless.
 	var statusErr error
 	if statusChanged {
 		if err := r.Status().Update(ctx, &app); err != nil {
@@ -241,10 +244,15 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // already, so that a later delete waits for tearDown instead of racing it.
 //
 // The ContainsFinalizer guard is a correctness guard, not an optimisation, for
-// the same reason the status write further down is conditional: an Update issued
-// on every pass bumps the CR's resourceVersion, which wakes the For() watch,
-// which reconciles again — a loop fed by nothing but itself. In the steady state
-// this function reads one in-memory slice and writes nothing.
+// the same reason the status write further down is conditional — though not
+// quite the obvious one. An unguarded Update sending back a byte-identical
+// object is collapsed by the API server: no etcd write, the same resourceVersion
+// returned, no watch event. What the guard buys is one fewer write request per
+// pass for every ManagedApp in the cluster, forever, plus immunity to the cases
+// where the write *does* land — a mutating webhook rewriting some other field,
+// or a stale cache read — because those bump the resourceVersion, which wakes
+// the For() watch, which reconciles again. In the steady state this function
+// reads one in-memory slice and writes nothing. See ADR-0018.
 //
 // The write is a plain Update rather than an apply because metadata.finalizers
 // is a list of strings with no merge key: server-side apply would have bosun

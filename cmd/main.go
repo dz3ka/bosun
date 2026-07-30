@@ -1,7 +1,8 @@
-// Command manager runs the Bosun controller manager: it registers the
-// ManagedApp scheme, starts the reconciler that turns a ManagedApp into a
-// Deployment and a Service, and serves metrics and health probes. /readyz
-// reports that it reached the API server and synced its cache.
+// Command manager runs the Bosun controller manager: it registers the platform
+// scheme, starts the reconciler that turns a ManagedApp into a Deployment and a
+// Service and the one that turns a PaymentStack into its ManagedApps, database
+// and topics, and serves metrics and health probes. /readyz reports that it
+// reached the API server and synced its cache.
 package main
 
 import (
@@ -63,6 +64,20 @@ func main() {
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to set up the ManagedApp controller")
+		os.Exit(1)
+	}
+
+	// A second reconciler, wired the same way and in its own block. Neither
+	// CloudNativePG's Cluster nor Redpanda's Topic is added to the scheme above:
+	// the PaymentStack controller writes both as *unstructured.Unstructured, which
+	// the client resolves through the RESTMapper rather than the scheme, so the
+	// manager starts on a cluster where those CRDs are not installed at all.
+	stackReconciler := &controller.PaymentStackReconciler{
+		Client:   mgr.GetClient(),
+		Recorder: mgr.GetEventRecorderFor("paymentstack-controller"),
+	}
+	if err := stackReconciler.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to set up the PaymentStack controller")
 		os.Exit(1)
 	}
 

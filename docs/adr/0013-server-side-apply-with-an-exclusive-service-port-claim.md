@@ -1,6 +1,6 @@
 # ADR-0013: Owned objects are server-side applied, with an exclusive Service port claim
 
-- **Status:** Accepted
+- **Status:** Accepted · scoped in part by [ADR-0022](0022-unstructured-apply-for-kinds-without-apply-configurations.md)
 - **Date:** 2026-07-29
 - **Deciders:** Bogdan Dzekic
 - **Supersedes:** [ADR-0009](0009-createorupdate-now-server-side-apply-in-m2.md)

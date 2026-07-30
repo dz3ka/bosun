@@ -54,8 +54,17 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0013](0013-server-side-apply-with-an-exclusive-service-port-claim.md) | Owned objects are server-side applied, with an exclusive Service port claim | Accepted · supersedes 0009 |
 | [0014](0014-status-stays-a-status-update-not-an-apply.md) | `ManagedApp.status` stays a `Status().Update`, not an apply | Accepted |
 | [0015](0015-deferred-map-refresh-warns-in-the-artifact.md) | A deliberately deferred map refresh warns in the map itself, not in every brief | Accepted |
-| [0016](0016-single-pass-teardown-behind-a-finalizer.md) | Teardown is a single pass, gated by a finalizer | Accepted |
+| [0016](0016-single-pass-teardown-behind-a-finalizer.md) | Teardown is a single pass, gated by a finalizer | Accepted · superseded for `PaymentStack` by 0026 |
 | [0017](0017-teardown-is-reported-with-events-not-only-logs.md) | Teardown is reported with Events, including a Warning on its failure paths | Accepted |
 | [0018](0018-finalizer-written-with-a-guarded-metadata-update.md) | The finalizer is written with a guarded metadata `Update`, a third write idiom | Accepted |
 | [0019](0019-no-condition-and-no-status-write-while-terminating.md) | No condition and no status write while a `ManagedApp` is terminating | Accepted |
 | [0020](0020-notfound-on-the-finalizer-add-is-swallowed-at-the-call-site.md) | A `NotFound` on the finalizer add is swallowed at the call site, not inside the helper | Accepted |
+| [0021](0021-baseline-claims-are-verified-against-history.md) | A carried baseline or delta claim is verified against git history, not the current tree | Accepted |
+| [0022](0022-unstructured-apply-for-kinds-without-apply-configurations.md) | Kinds with no generated apply configuration are applied unstructured | Accepted · scopes 0013 in part |
+| [0023](0023-vendored-third-party-crds-outside-the-kustomize-overlay.md) | Third-party CRDs are vendored verbatim, and deliberately kept out of the kustomize overlay | Accepted |
+| [0024](0024-flat-app-list-with-deterministic-child-names.md) | A `PaymentStack` is a flat app list plus required database and messaging blocks, with derived child names | Accepted · amended in part by 0028 |
+| [0025](0025-topic-object-names-keep-the-stack-prefix.md) | Topic object names keep the stack prefix; the Kafka name travels in `spec.overwriteTopicName` | Accepted |
+| [0026](0026-two-phase-ordered-teardown-for-paymentstack.md) | `PaymentStack` teardown is two-phase and ordered, superseding ADR-0016 for this kind only | Accepted · supersedes 0016 for `PaymentStack` · narrowed in part by 0028 |
+| [0027](0027-stack-status-is-two-state-conditions-and-no-counts.md) | `PaymentStack.status` is `observedGeneration` plus two-state conditions, and nothing else | Accepted |
+| [0028](0028-orphaned-children-are-reaped-from-an-owner-uid-scoped-list.md) | Orphaned children are reaped from an owner-UID-scoped list, and only `ManagedApp`s | Accepted · amends 0024 in part · narrows 0026 in part |
+| [0029](0029-name-uniqueness-by-cel-not-listtype-map.md) | Name uniqueness in a stack spec is a CEL rule, because declaration order is load-bearing | Accepted |

@@ -268,6 +268,16 @@ would take them with it. Step 9b is the mechanism that actually runs: bosun's
 finalizer holds the delete open while the controller removes both objects
 itself, so the teardown is something you can watch rather than infer.
 
+A bare kind cluster needs **no third-party CRDs** for any of the above, including
+the M3b `PaymentStack` controller: the manager watches only bosun's own kinds
+(`For(&PaymentStack{}).Owns(&ManagedApp{})`), so it starts cleanly against a
+cluster that has never heard of CloudNativePG or Redpanda. Applying a
+`PaymentStack` is the other half of that story — it creates a CloudNativePG
+`Cluster` and one Redpanda `Topic` per topic, and the API server rejects those
+until each operator's CRDs are installed. The vendored copies under
+`config/crd/vendor/` exist for envtest and are deliberately not installed by
+`make dev-install` ([ADR-0023](docs/adr/0023-vendored-third-party-crds-outside-the-kustomize-overlay.md)).
+
 ```bash
 # 10. Tear the cluster down.
 make dev-down
