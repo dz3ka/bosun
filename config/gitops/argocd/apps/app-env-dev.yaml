@@ -1,0 +1,45 @@
+# Delivery of the dev environment: the envs/dev overlay, synced into bosun-dev.
+#
+# Dev is the ONLY environment with `automated` sync, and that asymmetry with
+# stage is the design, not an oversight. Dev's contract is "main is what is
+# running": a merge to main lands in dev with no human in the loop, so the
+# distance between the repo and the cluster is always zero and drift is never
+# something to reason about.
+#
+#   * prune: true — an app deleted from envs/dev is deleted from the cluster.
+#     Without it, dev would accumulate resources that no longer exist in git and
+#     stop being a truthful preview of what a promotion would give stage.
+#   * selfHeal: true — a change made with `kubectl edit` against bosun-dev is
+#     reverted. This is deliberately hostile to hand-editing: an operator bug
+#     reproduced by hand-patching a live object is a bug nobody can reproduce
+#     from the repo, and dev is where that must not be possible.
+#
+# Both are safe here precisely because dev is disposable. Neither is safe in
+# stage — see app-env-stage.yaml for the other half of this decision.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: bosun-env-dev
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/dz3ka/bosun.git
+    targetRevision: main
+    # The env overlay, never config/gitops/base: the base carries placeholder
+    # image tags and no namespace, so it renders for review but is not
+    # appliable to anything.
+    path: config/gitops/envs/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: bosun-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # The overlay sets `namespace: bosun-dev` on its resources but does not
+      # contain a Namespace object, so Argo has to create it on first sync.
+      - CreateNamespace=true

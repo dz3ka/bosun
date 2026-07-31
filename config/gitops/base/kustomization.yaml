@@ -1,0 +1,23 @@
+# The environment-neutral definition of what bosun delivers: the custom
+# resources themselves, with no namespace, no name prefix and no environment in
+# them anywhere. Everything an environment differs by lives in an overlay under
+# ../envs/, so a diff between two environments is exactly their difference and
+# nothing else.
+#
+# This root is not applied directly. It renders on its own so it can be verified
+# on its own, but the placeholder image tags below it are never what reaches a
+# cluster.
+#
+# The CRDs are deliberately absent from `resources:`. They are installed once per
+# cluster from config/crd (`make dev-install`); shipping them again per
+# environment would have two environments race to own one cluster-scoped object.
+resources:
+  - managedapp.yaml
+  - paymentstack.yaml
+
+# The image paths for this repo's CRDs. Loaded once, here, because a base's
+# configurations are inherited by every overlay built on it — see the file
+# itself for why an `images:` transformer is the only sanctioned way to move a
+# tag in this tree.
+configurations:
+  - images-fieldspec.yaml

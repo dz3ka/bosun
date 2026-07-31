@@ -1,0 +1,47 @@
+# The one object a human applies by hand. Everything else in this tree is
+# reached through it: it points Argo CD at ./apps, and ./apps is the list of the
+# per-environment Applications. Adding an environment then means adding a file
+# and a line to a kustomization, not remembering to run a second `kubectl apply`
+# against a cluster — which is the whole point of an app-of-apps.
+#
+# What it deliberately does NOT manage:
+#
+#   * The bosun operator. Delivering the operator itself needs a Dockerfile,
+#     RBAC, a config/manager overlay and cmd/main.go's loopback constants turned
+#     into flags — ADR-0006's named trigger for a milestone of its own. Until
+#     then the operator runs out-of-cluster via `make dev-run`, and this tree
+#     delivers only the resources it reconciles.
+#   * The CRDs. An `app-crds` Application was considered and cut: CRDs are
+#     cluster-scoped and installed once per cluster by `make dev-install`, so
+#     syncing them from here would split ownership of the control plane between
+#     Argo and make, and would introduce a CRD-before-CR ordering hazard that
+#     only sync waves could paper over.
+#
+# So this file's blast radius is exactly two child Applications, and each of
+# those delivers custom resources into one namespace.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: bosun-root
+  # Applications live beside the Argo CD control plane, not beside the workloads
+  # they deliver. This is Argo's own namespace, never bosun-dev or bosun-stage.
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/dz3ka/bosun.git
+    targetRevision: main
+    # The directory of child Applications — not config/gitops/base, and not an
+    # env overlay. This Application delivers Applications.
+    path: config/gitops/argocd/apps
+  destination:
+    server: https://kubernetes.default.svc
+    # The children are created into argocd, which is also where they declare
+    # themselves to live; the two must agree or Argo would report the root
+    # permanently OutOfSync.
+    namespace: argocd
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true

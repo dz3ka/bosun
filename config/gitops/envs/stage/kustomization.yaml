@@ -1,0 +1,23 @@
+# The stage environment: the base resources, in namespace bosun-stage, at the
+# version stage is currently running.
+#
+# Stage trails dev by design. It moves only when a promotion copies dev's tag
+# down into the images block below, which is why stage's tag being older than
+# dev's is the expected state rather than something to fix by hand.
+#
+# The overlay holds three things and nothing else: where the base is, which
+# namespace it lands in, and which image tag runs. It carries no `configurations:`
+# of its own — the base's images fieldSpec is inherited — and no patches, because
+# a patch is exactly what the fieldSpec exists to avoid.
+resources:
+  - ../../base
+
+namespace: bosun-stage
+
+# The promotion surface. hack/promote-image.sh matches the name below as a
+# literal string and rewrites that entry's newTag line, so keep the shape: one
+# entry, name then newTag, name unquoted, tag quoted (an unquoted 1.29 would
+# parse as a float and an unquoted tag is one edit away from being one).
+images:
+  - name: nginx
+    newTag: "1.27-alpine"

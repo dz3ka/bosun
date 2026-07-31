@@ -12,9 +12,10 @@ observable reality. Written in Go.*
 
 ## Status
 
-**M1 (controller + status), M2 (server-side apply) and M3a (finalizer +
-teardown) complete — a `ManagedApp` now runs something, and cleans up after
-itself when deleted.**
+**M1 (controller + status), M2 (server-side apply), M3a (finalizer + teardown),
+M3b (`PaymentStack` composition) and M4a (GitOps delivery) complete — a
+`ManagedApp` now runs something, cleans up after itself when deleted, composes
+into a stack, and is delivered per environment from this repository.**
 Applying one produces a Deployment and a Service the operator owns, and the CR
 reports back what became of them: `observedGeneration` plus `Ready` and
 `Progressing` conditions on the status subresource (PRD F4), with Events on the
@@ -182,8 +183,12 @@ so the spec grows a field at the milestone that honours it, not before.
 | `api/v1alpha1/` | present | `ManagedApp` types, validation markers, scheme registration, generated deepcopy |
 | `cmd/` | present | manager binary: logging, scheme, controller registration, metrics and health probes |
 | `config/crd/` | present | generated CRD manifest + kustomize overlay applied by `make dev-install` |
+| `config/crd/vendor/` | present | third-party CRDs vendored verbatim for envtest (CNPG, Redpanda, Argo CD `Application`) — deliberately not in the overlay |
+| `config/gitops/` | present | GitOps delivery: environment-neutral base, `envs/dev` and `envs/stage` overlays, Argo CD app-of-apps |
 | `config/samples/` | present | one `ManagedApp` that exercises server-side defaulting |
 | `internal/controller/` | present | `ManagedApp` reconciler: server-side apply of the owned Deployment/Service, Ready/Progressing conditions, events |
+| `hack/` | present | the GitOps render gate and the image-promotion script, both cluster-free |
+| `docs/learning/` | present | per-milestone Go/Kubernetes lessons written after each shipped milestone |
 | `cmd/bosunctl/` | *planned (M6+)* | operator CLI: scaffold, render/dry-run, stack status |
 
 Logging is `log/slog` bridged into logr rather than zap, so the JSON handler the
@@ -306,8 +311,118 @@ make manifests  # regenerate the CRD YAML from the API types
 
 `generate` and `manifests` are deliberately *not* prerequisites of `build` or
 `test`: generation is explicit, and generated-code drift is a CI failure rather
-than something a local build silently repairs. There are 13 targets and no `help`
+than something a local build silently repairs. There are 14 targets and no `help`
 target — read the Makefile, it is short and each target carries a comment.
+
+## GitOps delivery
+
+`config/gitops/` is what each environment runs, held in git. It is three layers:
+
+```
+config/gitops/
+  base/            the environment-neutral CRs: one ManagedApp, one PaymentStack
+  envs/dev/        base + namespace bosun-dev + the image tag dev runs
+  envs/stage/      base + namespace bosun-stage + the image tag stage runs
+  argocd/          root-app.yaml (applied by hand) -> apps/ (one Application per env)
+```
+
+The base carries no namespace and no real tag; overlays add both, and nothing
+else — no patches, because a patch is exactly what the images fieldSpec exists to
+avoid ([ADR-0031](docs/adr/0031-promotion-rewrites-workload-images-via-an-images-transformer.md)).
+The app-of-apps delivers **only** those custom resources: not the operator, which
+still runs out-of-cluster under `make dev-run`, and not the CRDs, which
+`make dev-install` owns
+([ADR-0030](docs/adr/0030-app-of-apps-manages-custom-resources-not-the-operator.md)).
+
+Nothing in this tree is compiled or unit-tested, so a typo in an overlay would
+otherwise surface when Argo CD tries to sync it. The render gate is the check:
+
+```bash
+make gitops-render      # renders all 4 kustomize roots; one "ok <root> (N docs)" line each
+```
+
+It runs in CI on every push to `main` and on every pull request, and needs
+`kubectl` but **no cluster** — it never
+opens a kubeconfig. It fails on a render error *and* on a root that renders zero
+documents, since `kubectl kustomize` happily exits 0 for a kustomization whose
+`resources:` was emptied or misspelled.
+
+### Promoting an image
+
+Dev is deliberately **ahead** of stage: base and `envs/stage` sit at
+`1.27-alpine`, `envs/dev` at `1.29-alpine`. A tag that is higher in dev is the
+steady state, not drift — promotion is the act that moves stage *up to* what dev
+already proved.
+
+```bash
+# 1. Rewrite one newTag line in the stage overlay (re-renders it before returning).
+hack/promote-image.sh stage nginx 1.29-alpine
+
+# 2. Read the diff. It must be exactly one line.
+git diff config/gitops/envs/stage/kustomization.yaml
+
+# 3. Commit and open a PR — that is the whole promotion.
+git commit -am 'promote nginx 1.29-alpine to stage'
+```
+
+**A promotion is a git commit and never a cluster write.** The script has no
+`kubectl apply`, no patch and no kubeconfig; pushing a tag straight at the API
+server would put running state ahead of the repository, which is the one failure
+GitOps exists to prevent. The cluster catches up when Argo syncs — automatically
+in dev, on request in stage, and that asymmetry *is* the promotion boundary.
+
+There is no bosun image in any of this. The repo has no `Dockerfile` and CI
+builds no image; what a promotion moves is the workload image inside the CRs.
+
+### Live acceptance of the app-of-apps — DOCUMENTED, NOT RUN
+
+> ⚠️ **The procedure below has never been executed.** Neither `kind` nor Argo CD
+> is installed on the development host, so this is a written procedure, not a
+> verified one. Everything above it *is* verified — the render gate runs in CI,
+> and the three Application manifests are admitted by a real API server in
+> envtest against Argo CD's own vendored CRD. What is unproven is only the last
+> mile: that a live Argo CD does with them what they say.
+
+Against a kind cluster with Argo CD already installed in namespace `argocd`:
+
+```bash
+# 1. Apply the one object a human applies by hand.
+kubectl apply -f config/gitops/argocd/root-app.yaml
+
+# 2. The root should produce two children, in argocd, not in the workload namespaces.
+kubectl -n argocd get applications
+
+# 3. Dev syncs itself (automated + prune + selfHeal); stage waits for a human.
+kubectl -n argocd get application bosun-env-dev   -o jsonpath='{.status.sync.status}'
+kubectl -n argocd get application bosun-env-stage -o jsonpath='{.status.sync.status}'
+
+# 4. The delivered custom resources, one namespace per environment.
+kubectl -n bosun-dev get managedapp,paymentstack
+
+# 5. Promote stage by syncing it, once its overlay holds the tag you want.
+#    This step is the one that needs the Argo CD CLI as an extra prerequisite;
+#    everything above it is plain kubectl.
+argocd app sync bosun-env-stage
+```
+
+Three things to expect rather than debug:
+
+- **The `PaymentStack` will sit Degraded on a bare kind cluster.** It creates a
+  CloudNativePG `Cluster` and Redpanda `Topic`s, and the API server rejects those
+  until each operator's CRDs are installed. That is the documented behaviour of
+  the manual flow above, unchanged by delivering it through Argo — expected, not
+  a regression.
+- **A live cluster shows `replicas: 1` where the render shows nothing.**
+  `storefront` and `ledger` omit `replicas`, so the API server defaults it. A
+  server-added default that the render does not contain is not drift.
+- **`hack/` is GNU-only.** Between them the two scripts use `chmod --reference`
+  and `find -printf`, which are fine on Fedora and on `ubuntu-latest` and would
+  break on macOS or BSD userland.
+
+Nothing under `config/gitops/` contains a Secret, a `secretGenerator`, or any
+credential — by construction, and it is meant to stay that way. Secrets are M4b
+(External Secrets Operator), and the point of splitting them off is that "nothing
+sensitive in git" is a claim worth being able to make about this directory today.
 
 ## Repository layout
 
@@ -322,13 +437,17 @@ cmd/
 config/
   crd/bases/    generated CRD manifest
   crd/          kustomize overlay applied by `make dev-install`
+  crd/vendor/   third-party CRDs vendored verbatim for envtest, outside the overlay
+  gitops/       delivery: base CRs, envs/dev + envs/stage overlays, ArgoCD app-of-apps
   samples/      example ManagedApp custom resource
 internal/
   controller/   ManagedApp reconciler, owned-object builders, condition derivation
+hack/           gitops-render.sh (the render gate) and promote-image.sh, both cluster-free
 docs/
   adr/          architecture decision records
+  learning/     per-milestone Go/Kubernetes lessons
 .github/
-  workflows/    CI (build, vet, lint, codegen-drift, race tests)
+  workflows/    CI (build, vet, lint, codegen-drift, race tests, gitops render)
 ```
 
 `cmd/main.go` sits at the path the kubebuilder layout enforces rather than in a
@@ -346,8 +465,9 @@ Milestone titles from PRD §8. Each milestone is one `/ship` cycle.
 | **M1** ✅ | `ManagedApp` controller (Deployment/Service) with status conditions |
 | **M2** ✅ | Server-side apply under a dedicated field manager, owner refs |
 | **M3a** ✅ | Finalizer on `ManagedApp` + explicit single-pass teardown of its owned Deployment/Service |
-| **M3b** | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
-| **M4** | GitOps (ArgoCD app-of-apps) + secrets (External Secrets Operator) |
+| **M3b** ✅ | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
+| **M4a** ✅ | GitOps delivery: kustomize base + dev/stage overlays, ArgoCD app-of-apps, image promotion |
+| **M4b** | Secrets: External Secrets Operator, nothing sensitive in Git, rotation runbook |
 | **M5** | Preview environments per PR + TTL garbage collection |
 | **M6** | Observability golden path (auto dashboards, SLO burn-rate alerts) |
 | **M7** | Chaos/e2e conformance suite + full-ecosystem demo + capstone writeup |

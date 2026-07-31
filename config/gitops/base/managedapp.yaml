@@ -1,0 +1,24 @@
+# The standalone application of the GitOps demo: a ManagedApp that belongs to no
+# stack, so the delivery pipeline is exercised against both root kinds rather
+# than only the composite one.
+#
+# The name is environment-neutral on purpose. Every environment gets its own
+# namespace from its overlay, not its own name, so the same object name in
+# bosun-dev and bosun-stage refers to the same application at two different
+# versions — which is what makes "what is deployed where" a single diff.
+apiVersion: platform.bosun.dev/v1alpha1
+kind: ManagedApp
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: storefront
+spec:
+  # The tag here is the placeholder every overlay overwrites through the
+  # `images:` transformer; it is never deployed as written. It still matches
+  # stage's tag rather than dev's so that a base rendered on its own is a
+  # plausible object, not an accidental preview of the newest build.
+  image: nginx:1.27-alpine
+  # port is set explicitly because this image serves on 80 and the CRD's default
+  # is 8080 — leaving it out would build the Deployment and Service around a port
+  # nothing listens on.
+  port: 80

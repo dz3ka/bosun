@@ -1,0 +1,28 @@
+# Teaches kustomize's `images:` transformer where an image lives inside this
+# repo's own CRDs. It has to be told: the built-in image paths are hard-coded to
+# PodSpec-shaped resources (Deployment, Job, Pod, ...) and a ManagedApp or a
+# PaymentStack is neither — kustomize sees `spec.image` as an ordinary string and
+# leaves it alone, silently, with no error to notice.
+#
+# Declared here in the base and referenced from base/kustomization.yaml, once:
+# a fieldSpec loaded by a base is inherited by every overlay built on it, so
+# repeating `configurations:` in an environment overlay only creates a second
+# copy to forget to update.
+#
+# This file is also the reason no environment overlay needs a patch to move an
+# image. A strategic-merge patch naming one entry of `spec.apps` replaces the
+# whole list rather than merging into it (the list has no merge key — uniqueness
+# is a CEL rule, not `listType=map`, by ADR-0029, precisely so declaration order
+# stays load-bearing), and a JSON6902 patch would address entries by index, which
+# couples the overlay to that same order. The transformer below rewrites the tag
+# wherever it finds one and touches nothing else.
+images:
+  # ManagedApp: one image, at the top of the spec.
+  - path: spec/image
+    kind: ManagedApp
+    group: platform.bosun.dev
+  # PaymentStack: one image per entry of spec.apps. The `[]` visits every entry,
+  # so adding an app to the list needs no change here.
+  - path: spec/apps[]/image
+    kind: PaymentStack
+    group: platform.bosun.dev

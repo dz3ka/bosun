@@ -1,0 +1,14 @@
+# The set of environments bosun delivers to, as a list. The root Application
+# points here, so this file is the single place an environment is added to or
+# removed from the delivery pipeline.
+#
+# It is intentionally nothing but `resources:`. No `namespace:`, because each
+# Application already declares `metadata.namespace: argocd` for itself and a
+# namespace transformer here would rewrite the wrong thing the day a non-
+# Application object is ever added. No patches and no transformers, because the
+# dev/stage difference these two files exist to express — automated sync versus
+# manual — should be readable in the files themselves rather than assembled from
+# a base plus an overlay one directory away.
+resources:
+  - app-env-dev.yaml
+  - app-env-stage.yaml

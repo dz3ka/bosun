@@ -1,0 +1,45 @@
+# Delivery of the stage environment: the envs/stage overlay, synced into
+# bosun-stage.
+#
+# There is deliberately NO `automated` block here. Stage is manual-sync, and
+# that is the entire mechanical content of "promotion" in this design: dev
+# follows main automatically, stage moves only when someone syncs it. Without
+# the asymmetry both environments would always hold the same tag, the images
+# block in envs/stage would never differ from envs/dev, and there would be
+# nothing left for a promotion to mean.
+#
+# Two consequences worth naming, since neither is an accident:
+#
+#   * A promotion is two steps — commit the new tag into envs/stage, then sync
+#     this Application. Between them Argo reports stage OutOfSync, and that
+#     OutOfSync state IS the "ready to promote" signal, not a fault.
+#   * Nothing is pruned or self-healed in stage without a human asking for it.
+#     An emergency `kubectl` change to bosun-stage survives until someone syncs,
+#     which is the behaviour an incident wants and the opposite of what dev
+#     wants.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: bosun-env-stage
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/dz3ka/bosun.git
+    targetRevision: main
+    # The env overlay, never config/gitops/base: the base carries placeholder
+    # image tags and no namespace, so it renders for review but is not
+    # appliable to anything.
+    path: config/gitops/envs/stage
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: bosun-stage
+  syncPolicy:
+    # syncOptions apply to a manual sync too — this only says what a sync does
+    # when one is requested, not that one happens on its own.
+    syncOptions:
+      # The overlay sets `namespace: bosun-stage` on its resources but does not
+      # contain a Namespace object, so Argo has to create it on first sync.
+      - CreateNamespace=true

@@ -23,7 +23,7 @@ export KIND_EXPERIMENTAL_PROVIDER
 # expanded once here instead of recursing.
 export PATH := $(PATH):$(shell go env GOPATH)/bin:$(HOME)/.local/bin
 
-.PHONY: all build generate manifests test vet lint tidy dev-up dev-install dev-run dev-down clean
+.PHONY: all build generate manifests test vet lint tidy gitops-render dev-up dev-install dev-run dev-down clean
 
 all: build
 
@@ -61,6 +61,12 @@ lint:
 ## tidy: sync go.mod/go.sum
 tidy:
 	go mod tidy
+
+## gitops-render: render every kustomize root under config/gitops (needs kubectl, not a cluster)
+## The only check config/gitops gets: nothing there is compiled or tested, so an
+## overlay is otherwise first validated when ArgoCD tries to sync it.
+gitops-render:
+	hack/gitops-render.sh
 
 ## dev-up: create the local kind cluster (--wait turns a hung start into a failure)
 dev-up:

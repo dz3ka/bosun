@@ -68,3 +68,6 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0027](0027-stack-status-is-two-state-conditions-and-no-counts.md) | `PaymentStack.status` is `observedGeneration` plus two-state conditions, and nothing else | Accepted |
 | [0028](0028-orphaned-children-are-reaped-from-an-owner-uid-scoped-list.md) | Orphaned children are reaped from an owner-UID-scoped list, and only `ManagedApp`s | Accepted · amends 0024 in part · narrows 0026 in part |
 | [0029](0029-name-uniqueness-by-cel-not-listtype-map.md) | Name uniqueness in a stack spec is a CEL rule, because declaration order is load-bearing | Accepted |
+| [0030](0030-app-of-apps-manages-custom-resources-not-the-operator.md) | The app-of-apps delivers per-environment custom resources, and deliberately not the operator | Accepted |
+| [0031](0031-promotion-rewrites-workload-images-via-an-images-transformer.md) | Promotion rewrites workload images through a kustomize `images:` transformer over a CRD fieldSpec | Accepted |
+| [0032](0032-adr-0029-holds-and-atomic-lists-are-not-patched.md) | ADR-0029's re-open trigger has not fired, and atomic lists may not be patched per entry | Accepted · confirms 0029 |

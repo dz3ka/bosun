@@ -1,0 +1,42 @@
+# The composite application of the GitOps demo: one PaymentStack, delivered to
+# every environment from this single definition.
+#
+# The two apps are what the promotion story is told with — both carry an image,
+# both are rewritten by the same `images:` transformer, and neither is addressed
+# by name or by index from an overlay. Their order is load-bearing (the stack
+# reports the first not-ready child in declaration order), so it is fixed here
+# and nothing downstream is allowed to disturb it.
+#
+# Names are environment-neutral: the overlays add a namespace, never a prefix or
+# a suffix. A name prefix would change the child object names the operator
+# derives (`<stack>--<app>`), so dev and stage would stop being the same stack in
+# two places and start being two different stacks.
+apiVersion: platform.bosun.dev/v1alpha1
+kind: PaymentStack
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: payments
+spec:
+  apps:
+    - name: checkout
+      image: nginx:1.27-alpine
+      replicas: 2
+      # port is explicit for the same reason as in managedapp.yaml: this image
+      # serves on 80, the CRD defaults to 8080.
+      port: 80
+    - name: ledger
+      image: nginx:1.27-alpine
+      port: 80
+  database:
+    instances: 1
+    storageSize: 1Gi
+  messaging:
+    # clusterRef names a Redpanda cluster expected to already exist in whichever
+    # namespace this renders into; it is deliberately the same name in every
+    # environment, since the namespace is what separates them.
+    clusterRef: payments
+    topics:
+      - name: payment.authorized
+        partitions: 3
+      - name: payment.settled

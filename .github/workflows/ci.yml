@@ -31,6 +31,8 @@ jobs:
         run: make vet
       - name: build
         run: make build
+      - name: gitops render
+        run: make gitops-render
       - name: test
         run: make test
 
