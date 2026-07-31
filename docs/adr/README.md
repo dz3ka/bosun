@@ -72,3 +72,4 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0031](0031-promotion-rewrites-workload-images-via-an-images-transformer.md) | Promotion rewrites workload images through a kustomize `images:` transformer over a CRD fieldSpec | Accepted |
 | [0032](0032-adr-0029-holds-and-atomic-lists-are-not-patched.md) | ADR-0029's re-open trigger has not fired, and atomic lists may not be patched per entry | Accepted · confirms 0029 |
 | [0033](0033-the-context-guard-warns-at-half-the-budget.md) | The context guard's warn tier fires at half the budget, not two-thirds | Accepted · extends 0011 |
+| [0034](0034-eso-vs-sops-age.md) | Secrets arrive through External Secrets, not SOPS+age, and the pair ships un-synced | Accepted · confirms 0024's deferral · extends 0023 |

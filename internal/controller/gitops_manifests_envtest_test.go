@@ -26,6 +26,7 @@ package controller_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -152,6 +153,23 @@ func TestGitOpsApplicationManifestsAreValid(t *testing.T) {
 			assertNestedString(t, stored, tc.wantDestinationSpace, "spec", "destination", "namespace")
 			assertAutomatedSync(t, stored, tc.wantAutomated)
 		})
+	}
+
+	// A table is a list, and a list cannot notice a file nobody wrote a row for:
+	// a fourth Application under apps/ would be synced by the root and pinned by
+	// nothing here. kustomization.yaml is the root's own resource list and the
+	// only non-Application file this directory holds.
+	appsDir := filepath.Join("..", "..", "config", "gitops", "argocd", "apps")
+	entries, err := os.ReadDir(appsDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", appsDir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if want := []string{"app-env-dev.yaml", "app-env-stage.yaml", "kustomization.yaml"}; !slices.Equal(names, want) {
+		t.Errorf("%s holds %v, want exactly %v — an Application no case above pins is synced by the root and checked by nothing", appsDir, names, want)
 	}
 }
 

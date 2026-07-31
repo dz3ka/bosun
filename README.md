@@ -13,9 +13,12 @@ observable reality. Written in Go.*
 ## Status
 
 **M1 (controller + status), M2 (server-side apply), M3a (finalizer + teardown),
-M3b (`PaymentStack` composition) and M4a (GitOps delivery) complete — a
-`ManagedApp` now runs something, cleans up after itself when deleted, composes
-into a stack, and is delivered per environment from this repository.**
+M3b (`PaymentStack` composition), M4a (GitOps delivery) and M4b (secrets as
+references) complete — a `ManagedApp` now runs something, cleans up after itself
+when deleted, composes into a stack, and is delivered per environment from this
+repository. M4b adds an External Secrets pair that holds references and no
+credential; it renders and is admitted by an API server in envtest, and it is
+synced by nothing (see the rotation runbook below).**
 Applying one produces a Deployment and a Service the operator owns, and the CR
 reports back what became of them: `observedGeneration` plus `Ready` and
 `Progressing` conditions on the status subresource (PRD F4), with Events on the
@@ -183,7 +186,7 @@ so the spec grows a field at the milestone that honours it, not before.
 | `api/v1alpha1/` | present | `ManagedApp` types, validation markers, scheme registration, generated deepcopy |
 | `cmd/` | present | manager binary: logging, scheme, controller registration, metrics and health probes |
 | `config/crd/` | present | generated CRD manifest + kustomize overlay applied by `make dev-install` |
-| `config/crd/vendor/` | present | third-party CRDs vendored verbatim for envtest (CNPG, Redpanda, Argo CD `Application`) — deliberately not in the overlay |
+| `config/crd/vendor/` | present | third-party CRDs vendored verbatim for envtest (CNPG, Redpanda, Argo CD `Application`, External Secrets) — deliberately not in the overlay |
 | `config/gitops/` | present | GitOps delivery: environment-neutral base, `envs/dev` and `envs/stage` overlays, Argo CD app-of-apps |
 | `config/samples/` | present | one `ManagedApp` that exercises server-side defaulting |
 | `internal/controller/` | present | `ManagedApp` reconciler: server-side apply of the owned Deployment/Service, Ready/Progressing conditions, events |
@@ -324,6 +327,7 @@ config/gitops/
   envs/dev/        base + namespace bosun-dev + the image tag dev runs
   envs/stage/      base + namespace bosun-stage + the image tag stage runs
   argocd/          root-app.yaml (applied by hand) -> apps/ (one Application per env)
+  secrets/         the SecretStore + ExternalSecret pair — rendered, synced by nothing
 ```
 
 The base carries no namespace and no real tag; overlays add both, and nothing
@@ -338,7 +342,7 @@ Nothing in this tree is compiled or unit-tested, so a typo in an overlay would
 otherwise surface when Argo CD tries to sync it. The render gate is the check:
 
 ```bash
-make gitops-render      # renders all 4 kustomize roots; one "ok <root> (N docs)" line each
+make gitops-render      # renders all 5 kustomize roots; one "ok <root> (N docs)" line each
 ```
 
 It runs in CI on every push to `main` and on every pull request, and needs
@@ -420,9 +424,62 @@ Three things to expect rather than debug:
   break on macOS or BSD userland.
 
 Nothing under `config/gitops/` contains a Secret, a `secretGenerator`, or any
-credential — by construction, and it is meant to stay that way. Secrets are M4b
-(External Secrets Operator), and the point of splitting them off is that "nothing
-sensitive in git" is a claim worth being able to make about this directory today.
+credential — by construction, and it is meant to stay that way. That now includes
+`config/gitops/secrets/`, which holds only *references*: a Vault server URL, a KV
+mount, a role name, a remote key and a property name. The credential itself is a
+projected ServiceAccount token the External Secrets controller presents to Vault,
+so no byte of it is expressible in this tree. The choice of External Secrets over
+SOPS+age — which would have put encrypted ciphertext in git history permanently —
+is [ADR-0034](docs/adr/0034-eso-vs-sops-age.md); rotating one of those secrets is
+the runbook below.
+
+### Rotating a secret — DOCUMENTED, NOT RUN
+
+> ⚠️ **The procedure below has never been executed.** There is no External
+> Secrets controller, no Vault and no cluster on this development host, so none
+> of these commands has been run and nothing here has ever synced a secret. What
+> *is* verified: `config/gitops/secrets/` renders under the gate above, and its
+> exact bytes are admitted by a real API server in envtest against External
+> Secrets' own vendored CRDs, with every asserted field surviving the round-trip.
+> That proves the manifests are well-formed. It proves nothing about what a live
+> controller does with them.
+
+The pair is one `SecretStore` (`bosun-vault`) and one `ExternalSecret`
+(`checkout-payment-gateway`) in namespace `bosun-secrets`. Rotation happens in
+Vault; the cluster catches up on the next refresh.
+
+```bash
+# 1. Write the new version in Vault. This is the whole rotation — git is untouched.
+#    The trailing `-` reads the value from stdin. Passing it as an argument would
+#    leave the credential in the shell history and in /proc/<pid>/cmdline, which
+#    is the one place this mechanism is not supposed to put it.
+vault kv put secret/payments/checkout gateway_api_key=-
+
+# 2. Force an early sync rather than waiting out refreshInterval (1h).
+kubectl -n bosun-secrets annotate externalsecret checkout-payment-gateway \
+  force-sync="$(date +%s)" --overwrite
+
+# 3. Confirm the ExternalSecret is Ready and refreshed just now.
+kubectl -n bosun-secrets get externalsecret checkout-payment-gateway \
+  -o jsonpath="{.status.conditions[?(@.type=='Ready')].status}{'\n'}{.status.refreshTime}{'\n'}"
+
+# 4. Restart whatever mounted the old value — a Secret update is not a rollout.
+kubectl -n bosun-secrets rollout restart deployment/<consumer>
+
+# 5. Only once step 4 is healthy: revoke the previous version in Vault.
+#    `metadata get` lists the versions; destroy the one step 1 superseded and only
+#    that one. Deleting the key's metadata would take the new version with it, and
+#    the next refresh would replace a working Secret with a 404.
+vault kv metadata get secret/payments/checkout
+vault kv destroy -versions=<previous-version> secret/payments/checkout
+```
+
+**Nothing consumes this Secret yet.** `ManagedApp` has no field that projects one
+into a container, so step 4 has no target today and the pair is deliberately
+synced by no Argo CD `Application` — see ADR-0034 for the trigger that wires it
+in. And note what step 1 is *not*: rotation touches no git object at all, because
+git holds a reference and never a value. That is the property the whole mechanism
+was chosen for.
 
 ## Repository layout
 
@@ -438,7 +495,7 @@ config/
   crd/bases/    generated CRD manifest
   crd/          kustomize overlay applied by `make dev-install`
   crd/vendor/   third-party CRDs vendored verbatim for envtest, outside the overlay
-  gitops/       delivery: base CRs, envs/dev + envs/stage overlays, ArgoCD app-of-apps
+  gitops/       delivery: base CRs, envs/dev + envs/stage overlays, ArgoCD app-of-apps, unsynced secrets root
   samples/      example ManagedApp custom resource
 internal/
   controller/   ManagedApp reconciler, owned-object builders, condition derivation
@@ -467,7 +524,7 @@ Milestone titles from PRD §8. Each milestone is one `/ship` cycle.
 | **M3a** ✅ | Finalizer on `ManagedApp` + explicit single-pass teardown of its owned Deployment/Service |
 | **M3b** ✅ | `PaymentStack` composing ManagedApps + CloudNativePG + Redpanda topics |
 | **M4a** ✅ | GitOps delivery: kustomize base + dev/stage overlays, ArgoCD app-of-apps, image promotion |
-| **M4b** | Secrets: External Secrets Operator, nothing sensitive in Git, rotation runbook |
+| **M4b** ✅ | Secrets: External Secrets manifests holding references only, vendored ESO CRDs + envtest admission, rotation runbook — rendered, synced by nothing |
 | **M5** | Preview environments per PR + TTL garbage collection |
 | **M6** | Observability golden path (auto dashboards, SLO burn-rate alerts) |
 | **M7** | Chaos/e2e conformance suite + full-ecosystem demo + capstone writeup |
