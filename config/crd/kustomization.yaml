@@ -10,3 +10,4 @@
 resources:
 - bases/platform.bosun.dev_managedapps.yaml
 - bases/platform.bosun.dev_paymentstacks.yaml
+- bases/platform.bosun.dev_previewenvironments.yaml

@@ -1,0 +1,55 @@
+apiVersion: platform.bosun.dev/v1alpha1
+kind: PreviewEnvironment
+metadata:
+  labels:
+    app.kubernetes.io/name: bosun
+  name: previewenvironment-sample
+spec:
+  # ttlMinutes is spelled out here, and 30 rather than the default 60, because the
+  # default is the one number in this file that nothing else would reveal: an
+  # environment that is never edited expires exactly one hour after the API server
+  # recorded its creation, and the operator deletes it — the object, its stack, and
+  # everything the stack owns. Half an hour is the length of a pull-request review
+  # rather than of a working session, so applying this sample and walking away
+  # leaves a cluster with nothing in it.
+  #
+  # Legal range is 1-10080 (a week). 0 is rejected rather than defaulted, which is
+  # what the pointer in the Go type buys: "expire immediately" is a mistake worth a
+  # validation error, not a request worth honouring.
+  ttlMinutes: 30
+  # template is a PaymentStack's spec, inlined verbatim — so this block is the same
+  # thing platform_v1alpha1_paymentstack.yaml holds, and the operator creates one
+  # PaymentStack from it, named `<environment>--stack`. The environment is what
+  # makes it temporary; nothing about the stack itself knows it is a preview.
+  template:
+    apps:
+      # name is what makes each application stable: the operator matches what it
+      # already created by name, so swapping these two entries around is a no-op
+      # rather than a rename of both.
+      - name: checkout
+        image: nginx:1.27-alpine
+        replicas: 2
+        # port is defaulted to 8080, and this image serves on 80, so leaving it out
+        # here would build the Deployment and Service around a port nothing listens
+        # on.
+        port: 80
+      - name: ledger
+        image: nginx:1.27-alpine
+        # replicas and port are omitted on purpose: a read-back of this object shows
+        # the API server filling in 1 and 8080, and the defaults it applies are the
+        # ones copied into *this* CRD's schema from PaymentStack's, not the ones on
+        # the PaymentStack CRD — which never sees an object of this kind.
+    database:
+      instances: 2
+      storageSize: 2Gi
+    messaging:
+      # clusterRef names an existing Redpanda cluster in this namespace. The topic
+      # API requires it, so there is no default: a topic with nowhere to live is
+      # rejected rather than guessed at.
+      clusterRef: payments
+      topics:
+        - name: payment.authorized
+          partitions: 3
+          # replicationFactor is omitted: it defaults to 1, which is what a
+          # single-broker development cluster can actually satisfy.
+        - name: payment.settled

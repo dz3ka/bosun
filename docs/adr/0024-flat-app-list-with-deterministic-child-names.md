@@ -1,6 +1,6 @@
 # ADR-0024: A `PaymentStack` is a flat app list plus required database and messaging blocks, with derived child names
 
-- **Status:** Accepted · amended in part by [ADR-0028](0028-orphaned-children-are-reaped-from-an-owner-uid-scoped-list.md)
+- **Status:** Accepted · amended in part by [ADR-0028](0028-orphaned-children-are-reaped-from-an-owner-uid-scoped-list.md) · narrowed in part by [ADR-0037](0037-the-preview-environments-stack-is-never-adopted.md)
 - **Date:** 2026-07-30
 - **Deciders:** Bogdan Dzekic
 

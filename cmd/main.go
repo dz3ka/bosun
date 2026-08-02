@@ -1,13 +1,15 @@
 // Command manager runs the Bosun controller manager: it registers the platform
 // scheme, starts the reconciler that turns a ManagedApp into a Deployment and a
-// Service and the one that turns a PaymentStack into its ManagedApps, database
-// and topics, and serves metrics and health probes. /readyz reports that it
+// Service, the one that turns a PaymentStack into its ManagedApps, database and
+// topics, and the one that runs a PreviewEnvironment's templated stack until its
+// TTL elapses, and serves metrics and health probes. /readyz reports that it
 // reached the API server and synced its cache.
 package main
 
 import (
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -78,6 +80,21 @@ func main() {
 	}
 	if err := stackReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to set up the PaymentStack controller")
+		os.Exit(1)
+	}
+
+	// A third reconciler, wired the same way and in its own block, plus the one
+	// dependency neither of the others has: a clock. It is injected rather than
+	// called directly because this is the only controller whose output depends on
+	// the wall clock, and passing time.Now here is what lets its tests decide that
+	// an hour has passed without spending one.
+	previewReconciler := &controller.PreviewEnvironmentReconciler{
+		Client:   mgr.GetClient(),
+		Recorder: mgr.GetEventRecorderFor("previewenvironment-controller"),
+		Now:      time.Now,
+	}
+	if err := previewReconciler.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to set up the PreviewEnvironment controller")
 		os.Exit(1)
 	}
 

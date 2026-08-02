@@ -46,7 +46,7 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0005](0005-internal-controller-package-layout.md) | The reconciler lives in `internal/controller/`, not the PRD's `controllers/` | Accepted |
 | [0006](0006-out-of-cluster-run-target-no-rbac-markers.md) | M1 runs out-of-cluster, so there is no RBAC and no deployment config | Accepted |
 | [0007](0007-per-package-envtest-testmain.md) | Each envtest package owns its own control plane, with no shared testenv | Accepted |
-| [0008](0008-conditions-derived-from-rollout-state.md) | `Ready` and `Progressing` are derived from rollout state, not object existence | Accepted |
+| [0008](0008-conditions-derived-from-rollout-state.md) | `Ready` and `Progressing` are derived from rollout state, not object existence | Accepted · narrowed in part by 0035 |
 | [0009](0009-createorupdate-now-server-side-apply-in-m2.md) | Owned objects use `CreateOrUpdate`; server-side apply waits for M2 | Superseded by 0013 |
 | [0010](0010-no-degraded-condition-in-m1.md) | No `Degraded` condition in M1, deferred behind a named trigger | Accepted |
 | [0011](0011-mid-phase-context-self-estimation.md) | The agent pipeline self-estimates context mid-phase rather than waiting for the guard | Accepted |
@@ -62,7 +62,7 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0021](0021-baseline-claims-are-verified-against-history.md) | A carried baseline or delta claim is verified against git history, not the current tree | Accepted |
 | [0022](0022-unstructured-apply-for-kinds-without-apply-configurations.md) | Kinds with no generated apply configuration are applied unstructured | Accepted · scopes 0013 in part |
 | [0023](0023-vendored-third-party-crds-outside-the-kustomize-overlay.md) | Third-party CRDs are vendored verbatim, and deliberately kept out of the kustomize overlay | Accepted |
-| [0024](0024-flat-app-list-with-deterministic-child-names.md) | A `PaymentStack` is a flat app list plus required database and messaging blocks, with derived child names | Accepted · amended in part by 0028 |
+| [0024](0024-flat-app-list-with-deterministic-child-names.md) | A `PaymentStack` is a flat app list plus required database and messaging blocks, with derived child names | Accepted · amended in part by 0028 · narrowed in part by 0037 |
 | [0025](0025-topic-object-names-keep-the-stack-prefix.md) | Topic object names keep the stack prefix; the Kafka name travels in `spec.overwriteTopicName` | Accepted |
 | [0026](0026-two-phase-ordered-teardown-for-paymentstack.md) | `PaymentStack` teardown is two-phase and ordered, superseding ADR-0016 for this kind only | Accepted · supersedes 0016 for `PaymentStack` · narrowed in part by 0028 |
 | [0027](0027-stack-status-is-two-state-conditions-and-no-counts.md) | `PaymentStack.status` is `observedGeneration` plus two-state conditions, and nothing else | Accepted |
@@ -73,3 +73,6 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0032](0032-adr-0029-holds-and-atomic-lists-are-not-patched.md) | ADR-0029's re-open trigger has not fired, and atomic lists may not be patched per entry | Accepted · confirms 0029 |
 | [0033](0033-the-context-guard-warns-at-half-the-budget.md) | The context guard's warn tier fires at half the budget, not two-thirds | Accepted · extends 0011 |
 | [0034](0034-eso-vs-sops-age.md) | Secrets arrive through External Secrets, not SOPS+age, and the pair ships un-synced | Accepted · confirms 0024's deferral · extends 0023 |
+| [0035](0035-a-deadline-is-a-timer-not-a-watch.md) | A deadline is a timer, not a watch — `PreviewEnvironment` requeues on time and deletes itself at expiry | Accepted · narrows 0008 in part |
+| [0036](0036-inline-paymentstackspec-template-and-a-ttl-in-whole-minutes.md) | A `PreviewEnvironment` carries a whole `PaymentStackSpec` inline, and a TTL in whole minutes | Accepted |
+| [0037](0037-the-preview-environments-stack-is-never-adopted.md) | The preview environment's stack is named `<env>--stack`, and is never adopted | Accepted · narrows 0024 in part |

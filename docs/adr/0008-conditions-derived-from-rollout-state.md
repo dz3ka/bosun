@@ -1,6 +1,6 @@
 # ADR-0008: `Ready` and `Progressing` are derived from rollout state, not object existence
 
-- **Status:** Accepted
+- **Status:** Accepted · narrowed in part by [ADR-0035](0035-a-deadline-is-a-timer-not-a-watch.md)
 - **Date:** 2026-07-28
 - **Deciders:** Bogdan Dzekic
 
