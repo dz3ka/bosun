@@ -76,3 +76,5 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0035](0035-a-deadline-is-a-timer-not-a-watch.md) | A deadline is a timer, not a watch — `PreviewEnvironment` requeues on time and deletes itself at expiry | Accepted · narrows 0008 in part |
 | [0036](0036-inline-paymentstackspec-template-and-a-ttl-in-whole-minutes.md) | A `PreviewEnvironment` carries a whole `PaymentStackSpec` inline, and a TTL in whole minutes | Accepted |
 | [0037](0037-the-preview-environments-stack-is-never-adopted.md) | The preview environment's stack is named `<env>--stack`, and is never adopted | Accepted · narrows 0024 in part |
+| [0038](0038-the-hard-tier-says-whether-a-warn-preceded-it.md) | The context guard's hard tier says whether a warn preceded it | Accepted · extends 0033 and 0011 |
+| [0039](0039-a-map-cap-breach-escalates-at-the-third-refresh.md) | A codebase-map cap breach escalates to a trim work package at the third refresh | Accepted |
