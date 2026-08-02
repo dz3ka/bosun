@@ -481,6 +481,112 @@ in. And note what step 1 is *not*: rotation touches no git object at all, becaus
 git holds a reference and never a value. That is the property the whole mechanism
 was chosen for.
 
+## Preview environments
+
+A `PreviewEnvironment` is a `PaymentStack` that expires. CI renders one per pull
+request from a checked-in template, applies it, and the operator deletes it —
+and its child stack — when the TTL runs out
+([ADR-0035](docs/adr/0035-a-deadline-is-a-timer-not-a-watch.md),
+[ADR-0036](docs/adr/0036-inline-paymentstackspec-template-and-a-ttl-in-whole-minutes.md)).
+
+`.github/workflows/preview-environment.yml` is a **reusable** workflow. Another
+repository's pull-request job calls it:
+
+```yaml
+jobs:
+  preview:
+    uses: dz3ka/bosun/.github/workflows/preview-environment.yml@main
+    with:
+      pull-request-number: ${{ github.event.pull_request.number }}   # required, number
+      head-sha: ${{ github.event.pull_request.head.sha }}            # required, string
+      template-path: config/samples/platform_v1alpha1_paymentstack.yaml  # required, in *your* checkout
+      namespace: previews                                           # required, string
+      ttl-minutes: 60                                               # optional, default 60
+      images: nginx=1.29-alpine                                     # optional, comma-separated name=tag
+    secrets:
+      kubeconfig: ${{ secrets.PREVIEW_KUBECONFIG }}                 # required
+```
+
+It returns two outputs, `environment-name` and `namespace`. The name is derived,
+not chosen — `trunc(slug(repo), 30)-sha256(repo)[:8]-pr-N`, so the same pull
+request always renders the same object and a second push is an *update*. The
+repository and the head SHA travel as the annotations
+`platform.bosun.dev/repository` and `platform.bosun.dev/head-sha`; the CRD has no
+pull-request field ([ADR-0041](docs/adr/0041-pull-request-identity-is-the-name-and-two-annotations.md)).
+The same bytes run locally:
+
+```bash
+hack/preview-up.sh --repository owner/name --pull-request 7 \
+  --head-sha "$(git rev-parse HEAD)" \
+  --template config/samples/platform_v1alpha1_paymentstack.yaml \
+  --namespace previews --ttl-minutes 60 --image nginx=1.29-alpine
+```
+
+A preview is **applied straight at the API server** and is deliberately absent
+from `config/gitops/`: committed under an Argo CD `Application` with `selfHeal`,
+it would be recreated the instant the TTL deleted it — an endless create/expire
+loop ([ADR-0040](docs/adr/0040-a-preview-is-applied-by-ci-and-never-committed-to-gitops.md)).
+
+### What to know before you call it
+
+- **`repository: dz3ka/bosun` is hardcoded** in the reusable workflow, and cannot
+  be otherwise: inside a called workflow `github.repository` resolves to the *caller's*
+  repository, so an input for it could only ever disagree with the checkout the
+  caller's token performed. The consequence is a real constraint — if bosun is private, a
+  caller's default `GITHUB_TOKEN` cannot check it out, and the contract has no
+  token input. Callers need bosun public, or a fork plus a PAT.
+- **`kubectl` is assumed already on the runner.** True of GitHub-hosted
+  `ubuntu-latest`; a **self-hosted runner must install it itself**. No
+  setup-kubectl action was added rather than take on an unsanctioned dependency.
+- **The workflow is not runnable standalone.** It pins its own checkout to
+  `github.job_workflow_sha`, which is populated only inside a *called* workflow.
+  By design: the tooling that runs is the tooling that was called.
+- **Fork pull requests do not work, and this is not papered over.**
+  `secrets.kubeconfig` is empty for a fork-originated `pull_request` event, so
+  the apply fails — at the caller, where the trigger choice actually lives.
+- **Teardown is TTL-only.** Closing or merging the pull request deletes nothing;
+  the deadline does, up to a week later if a caller passes the maximum.
+- **Known limit:** `imageName` splits an override on the **last** `:`, so a
+  digest reference (`img@sha256:…`) or a registry port with no tag
+  (`reg:5000/nginx`) is mis-parsed. Out of scope, and it mirrors exactly what the
+  kustomize `images:` transformer does with the same input.
+- **There is no reachable shared cluster today.** Bosun's clusters are local
+  kind, so the workflow's apply path is first exercised end to end by the kind
+  e2e below rather than by a real deployment.
+- `actionlint` reports one finding on this workflow — `property
+  "job_workflow_sha" is not defined` — which is its `github` context type being
+  stale, not a defect.
+
+### Live acceptance — RUN
+
+Unlike the two procedures above, this one has been **executed**, and it is the
+first live acceptance run in this repository
+([ADR-0042](docs/adr/0042-the-ttl-and-the-adoption-refusal-are-proven-on-a-live-cluster.md)):
+
+```bash
+make preview-e2e     # its own kind cluster, deleted on exit; minutes, not seconds
+```
+
+It creates a cluster of its own (never the `dev-*` one), installs bosun's three
+CRDs, runs the manager out-of-cluster against it, and proves the two claims
+envtest structurally cannot — because envtest starts no controller-manager and
+its clock is a field a test writes:
+
+1. a one-minute TTL **actually elapses**, the environment deletes itself, its
+   child `PaymentStack` goes with it, and an `Expired` event is left behind;
+2. a foreign `PaymentStack` already sitting at the derived child name is
+   **refused, not adopted** — `Ready=False`, a `ReconcileFailed` event, and the
+   foreign object's `.spec` and `.ownerReferences` byte-identical afterwards
+   ([ADR-0037](docs/adr/0037-the-preview-environments-stack-is-never-adopted.md)).
+   Deleting the guard branch was checked to make this scenario fail.
+
+Expect `Progressing=True` / `Ready=False` throughout, and do not debug it: only
+bosun's CRDs are installed, so the stack's CloudNativePG and Redpanda children
+have nowhere to go ([ADR-0023](docs/adr/0023-vendored-third-party-crds-outside-the-kustomize-overlay.md)).
+The e2e waits out a real minute of wall clock, which is a **knowing exception**
+to this repo's no-sleeps-in-tests rule, scoped to acceptance runs only — a fake
+clock cannot prove a deadline fires in a real cluster.
+
 ## Repository layout
 
 ```
@@ -499,12 +605,13 @@ config/
   samples/      example ManagedApp custom resource
 internal/
   controller/   ManagedApp reconciler, owned-object builders, condition derivation
-hack/           gitops-render.sh (the render gate) and promote-image.sh, both cluster-free
+hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh + preview-e2e.sh (not)
 docs/
   adr/          architecture decision records
   learning/     per-milestone Go/Kubernetes lessons
 .github/
-  workflows/    CI (build, vet, lint, codegen-drift, race tests, gitops render)
+  workflows/    CI (build, vet, lint, codegen-drift, race tests, gitops render, preview e2e)
+                plus preview-environment.yml, the reusable per-PR preview workflow
 ```
 
 `cmd/main.go` sits at the path the kubebuilder layout enforces rather than in a

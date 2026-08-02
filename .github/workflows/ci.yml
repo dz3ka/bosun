@@ -36,6 +36,73 @@ jobs:
       - name: test
         run: make test
 
+  # The live proof: a kind cluster, the manager running out-of-cluster against it,
+  # a TTL that actually elapses and a stack the operator must refuse to adopt.
+  # It runs on pull requests, like every other job here, because a change that
+  # breaks it has to be stopped before it merges — the guard it covers
+  # (ADR-0037) lives in code an unrelated refactor can reach.
+  #
+  # What limits it is a path filter, not a weaker trigger. GitHub has no
+  # per-job `paths:`, and putting one on this workflow's `on:` would filter
+  # build-test and lint too, so the decision is a step: it compares the pull
+  # request against its base and skips the cluster only when nothing but
+  # documentation changed. Fail-closed, twice over — a comparison that errors
+  # fails the job, and one that reports no changed files at all is treated as
+  # broken and runs the proof anyway.
+  preview-e2e:
+    runs-on: ubuntu-latest
+    # The one job here that can hang rather than fail: a `kind create` that never
+    # gets a control plane holds the runner for GitHub's six-hour default. Half an
+    # hour is several times what the proof takes and still bounded.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The base commit has to be in the clone for the comparison below; the
+          # default shallow fetch has only the merge commit.
+          fetch-depth: 0
+      - name: decide whether the live proof has to run
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          run=true
+          if [[ -n "${BASE_SHA}" ]]; then
+            changed="$(git diff --name-only "${BASE_SHA}" HEAD)"
+            if [[ -z "${changed}" ]]; then
+              echo 'the diff against the base lists no files at all; running the proof'
+            elif ! grep -qvE '^(docs/|.*\.md$|LICENSE$)' <<<"${changed}"; then
+              echo 'documentation only; skipping the cluster'
+              run=false
+            fi
+          fi
+
+          echo "run=${run}" >>"${GITHUB_OUTPUT}"
+      - uses: actions/setup-go@v5
+        if: steps.filter.outputs.run == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: install kind
+        if: steps.filter.outputs.run == 'true'
+        uses: helm/kind-action@v1
+        with:
+          # The action installs the binary and stops there: the cluster belongs
+          # to hack/preview-e2e.sh, so that a developer running `make
+          # preview-e2e` and this job exercise the same setup rather than two.
+          install_only: true
+      - name: preview environment end-to-end
+        if: steps.filter.outputs.run == 'true'
+        env:
+          # The Makefile defaults kind's provider to podman for the developer
+          # host it was written on, with `?=` so an environment that knows
+          # better wins. A GitHub runner has docker, and its podman is not the
+          # engine kind-action's images were pulled with.
+          KIND_EXPERIMENTAL_PROVIDER: docker
+        run: make preview-e2e
+
   lint:
     runs-on: ubuntu-latest
     steps:

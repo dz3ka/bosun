@@ -1,6 +1,6 @@
 # ADR-0031: Promotion rewrites workload images through a kustomize `images:` transformer over a CRD fieldSpec
 
-- **Status:** Accepted
+- **Status:** Accepted · narrowed in part by [ADR-0040](0040-a-preview-is-applied-by-ci-and-never-committed-to-gitops.md)
 - **Date:** 2026-07-31
 - **Deciders:** Bogdan Dzekic
 

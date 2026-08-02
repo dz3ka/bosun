@@ -42,6 +42,7 @@ import (
 
 	platformv1alpha1 "github.com/dz3ka/bosun/api/v1alpha1"
 	"github.com/dz3ka/bosun/internal/controller"
+	"github.com/dz3ka/bosun/internal/preview"
 )
 
 // Restated as the literals they are, for the reason the other two suites restate
@@ -1129,6 +1130,117 @@ func TestPreviewEnvironmentSampleManifestIsValid(t *testing.T) {
 		// never installed and this whole test proves nothing.
 		if !apierrors.IsInvalid(err) {
 			t.Errorf("create error = %v, want an Invalid from the CRD's Minimum=1 validation", err)
+		}
+	})
+}
+
+// What internal/preview renders is a document for kubectl, so the only question
+// worth asking about it is whether an API server takes it. Its own tests are unit
+// tests and can only state what Build put in the struct; the schema that decides
+// whether that struct is admissible is generated from markers in api/v1alpha1 that
+// the rendering package never reads, and neither side fails to compile when they
+// drift apart. This is the case that notices.
+//
+// It renders from config/samples/platform_v1alpha1_paymentstack.yaml because that
+// is the file CI points --template at: a stack sample edited into something the
+// preview schema rejects fails here rather than in a pull request's pipeline, with
+// no cluster of its own to look at.
+//
+// The neighbouring sample test deliberately does not restate the CRD's defaulting,
+// and this one is not restating it either, despite reading two defaults back. The
+// claim here is about the *render*: that it leaves ttlMinutes unset and leaves the
+// template's omissions alone, deferring both to the schema instead of baking
+// numbers of its own into a document nobody would think to check.
+func TestPreviewEnvironmentRenderedForAPullRequestIsAdmissible(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+
+	const (
+		repository  = "dz3ka/bosun"
+		pullRequest = 42
+		headSHA     = "0f1e2d3c4b5a69788796a5b4c3d2e1f000112233"
+		overrideTag = "pr-42-0f1e2d3"
+	)
+
+	template, err := preview.LoadTemplate(
+		filepath.Join("..", "..", "config", "samples", "platform_v1alpha1_paymentstack.yaml"))
+	if err != nil {
+		t.Fatalf("load the stack template: %v", err)
+	}
+
+	// No TTLMinutes, which is how CI renders when nobody asked for one. The image
+	// override is the reason CI renders at all — it is where the pull request's
+	// freshly built tag enters — and the sample's two apps both run nginx, so the
+	// one entry has to reach both of them.
+	env, err := preview.Build(template, preview.Options{
+		Repository:  repository,
+		PullRequest: pullRequest,
+		HeadSHA:     headSHA,
+		Namespace:   namespace,
+		Images:      []string{"nginx=" + overrideTag},
+	})
+	if err != nil {
+		t.Fatalf("build the preview environment: %v", err)
+	}
+
+	if err := c.Create(ctx, env); err != nil {
+		t.Fatalf("create the rendered PreviewEnvironment: %v", err)
+	}
+
+	// The read-back is the assertion, not the Create: a CRD schema prunes what it
+	// does not define rather than objecting, so what the render actually delivered
+	// is only visible in what the API server kept.
+	stored := getPreviewEnvironment(ctx, t, namespace, env.Name)
+
+	t.Run("the pull request's identity survives as annotations", func(t *testing.T) {
+		// The keys are spelled out rather than imported for this file's usual
+		// reason: they are what somebody reads out of a `kubectl describe` when they
+		// have an environment on a cluster and need the commit it came from, and the
+		// name carries only a digest of the repository.
+		if got := stored.Annotations["platform.bosun.dev/repository"]; got != repository {
+			t.Errorf("stored repository annotation = %q, want %q", got, repository)
+		}
+		if got := stored.Annotations["platform.bosun.dev/head-sha"]; got != headSHA {
+			t.Errorf("stored head-sha annotation = %q, want %q", got, headSHA)
+		}
+	})
+
+	t.Run("the TTL the render left unset is the CRD's", func(t *testing.T) {
+		if stored.Spec.TTLMinutes == nil || *stored.Spec.TTLMinutes != 60 {
+			t.Errorf("stored ttlMinutes = %v, want the schema's own default 60 — a render that"+
+				" spelled a number out here would be a second place to change it",
+				stored.Spec.TTLMinutes)
+		}
+	})
+
+	t.Run("the override reaches every app running that image", func(t *testing.T) {
+		if got := len(stored.Spec.Template.Apps); got != 2 {
+			t.Fatalf("stored template.apps length = %d, want the sample's 2", got)
+		}
+		for i, app := range stored.Spec.Template.Apps {
+			if want := "nginx:" + overrideTag; app.Image != want {
+				t.Errorf("stored template.apps[%d] (%s) image = %q, want %q", i, app.Name, app.Image, want)
+			}
+		}
+	})
+
+	t.Run("and the template's omissions are defaulted, not rendered", func(t *testing.T) {
+		// The sample omits replicas and port on its second app on purpose. Reading
+		// them back filled in is what says the render copied the template rather than
+		// completing it: a value invented here would be bosun's opinion of a port,
+		// stored on the object, silently disagreeing with the CRD that owns it.
+		second := stored.Spec.Template.Apps[1]
+		if got := int32Value(t, second.Replicas, "template.apps[1].replicas"); got != 1 {
+			t.Errorf("stored template.apps[1].replicas = %d, want the schema's default 1", got)
+		}
+		if got := int32Value(t, second.Port, "template.apps[1].port"); got != 8080 {
+			t.Errorf("stored template.apps[1].port = %d, want the schema's default 8080", got)
+		}
+		// And the first app's spelled-out port is still its own, which is what makes
+		// the line above a default rather than a value written over everything.
+		if got := int32Value(t, stored.Spec.Template.Apps[0].Port, "template.apps[0].port"); got != 80 {
+			t.Errorf("stored template.apps[0].port = %d, want the sample's 80", got)
 		}
 	})
 }

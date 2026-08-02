@@ -69,7 +69,7 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0028](0028-orphaned-children-are-reaped-from-an-owner-uid-scoped-list.md) | Orphaned children are reaped from an owner-UID-scoped list, and only `ManagedApp`s | Accepted · amends 0024 in part · narrows 0026 in part |
 | [0029](0029-name-uniqueness-by-cel-not-listtype-map.md) | Name uniqueness in a stack spec is a CEL rule, because declaration order is load-bearing | Accepted |
 | [0030](0030-app-of-apps-manages-custom-resources-not-the-operator.md) | The app-of-apps delivers per-environment custom resources, and deliberately not the operator | Accepted |
-| [0031](0031-promotion-rewrites-workload-images-via-an-images-transformer.md) | Promotion rewrites workload images through a kustomize `images:` transformer over a CRD fieldSpec | Accepted |
+| [0031](0031-promotion-rewrites-workload-images-via-an-images-transformer.md) | Promotion rewrites workload images through a kustomize `images:` transformer over a CRD fieldSpec | Accepted · narrowed in part by 0040 |
 | [0032](0032-adr-0029-holds-and-atomic-lists-are-not-patched.md) | ADR-0029's re-open trigger has not fired, and atomic lists may not be patched per entry | Accepted · confirms 0029 |
 | [0033](0033-the-context-guard-warns-at-half-the-budget.md) | The context guard's warn tier fires at half the budget, not two-thirds | Accepted · extends 0011 |
 | [0034](0034-eso-vs-sops-age.md) | Secrets arrive through External Secrets, not SOPS+age, and the pair ships un-synced | Accepted · confirms 0024's deferral · extends 0023 |
@@ -78,3 +78,8 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0037](0037-the-preview-environments-stack-is-never-adopted.md) | The preview environment's stack is named `<env>--stack`, and is never adopted | Accepted · narrows 0024 in part |
 | [0038](0038-the-hard-tier-says-whether-a-warn-preceded-it.md) | The context guard's hard tier says whether a warn preceded it | Accepted · extends 0033 and 0011 |
 | [0039](0039-a-map-cap-breach-escalates-at-the-third-refresh.md) | A codebase-map cap breach escalates to a trim work package at the third refresh | Accepted |
+| [0040](0040-a-preview-is-applied-by-ci-and-never-committed-to-gitops.md) | A preview environment is applied directly by CI, and never committed to `config/gitops` | Accepted · narrows 0031 in part |
+| [0041](0041-pull-request-identity-is-the-name-and-two-annotations.md) | A pull request's identity lives in the preview's name and two annotations, not in the CRD | Accepted · upholds 0036 |
+| [0042](0042-the-ttl-and-the-adoption-refusal-are-proven-on-a-live-cluster.md) | Preview environments are verified in two tiers, and the second one is a live kind cluster | Accepted · confirms 0035 and 0037 live |
+| [0043](0043-the-untrusted-checkout-is-never-an-ancestor-of-bosuns-module-root.md) | The untrusted checkout is never an ancestor of bosun's module root | Accepted |
+| [0044](0044-the-render-disables-go-workspace-mode.md) | The render disables Go workspace mode | Accepted · extends 0043 |

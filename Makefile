@@ -23,7 +23,7 @@ export KIND_EXPERIMENTAL_PROVIDER
 # expanded once here instead of recursing.
 export PATH := $(PATH):$(shell go env GOPATH)/bin:$(HOME)/.local/bin
 
-.PHONY: all build generate manifests test vet lint tidy gitops-render dev-up dev-install dev-run dev-down clean
+.PHONY: all build generate manifests test vet lint tidy gitops-render preview-e2e dev-up dev-install dev-run dev-down clean
 
 all: build
 
@@ -67,6 +67,15 @@ tidy:
 ## overlay is otherwise first validated when ArgoCD tries to sync it.
 gitops-render:
 	hack/gitops-render.sh
+
+## preview-e2e: prove TTL expiry and the adoption refusal on a real cluster (needs kind, kubectl, a container engine)
+## Minutes, not seconds: it creates and deletes a kind cluster of its own — never
+## the dev-* one — and a TTL that expires for real has to be waited out. This is
+## the only check in this Makefile that starts a cluster, which is why it is not
+## part of `test`: envtest's control plane runs no controller-manager and has no
+## clock but the one a test writes, so neither claim can be made there.
+preview-e2e:
+	hack/preview-e2e.sh
 
 ## dev-up: create the local kind cluster (--wait turns a hung start into a failure)
 dev-up:

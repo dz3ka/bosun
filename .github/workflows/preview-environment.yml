@@ -1,0 +1,184 @@
+name: preview-environment
+
+# A reusable workflow: another repository's pull-request job calls this one to
+# stand up the preview environment for its pull request.
+#
+# What it does not take is as deliberate as what it does. There is no
+# `repository` input, because inside a called workflow `github.repository` is
+# already the *caller's* repository — an input for it could only ever disagree
+# with the checkout the caller's token actually performed. And there is no
+# `bosun-ref` input, because `github.job_workflow_sha` is the commit this file
+# was read from: the tooling that runs is the tooling that was called, and no
+# input can put those two out of step.
+#
+# The work itself is hack/preview-up.sh, unchanged and uninlined. A human
+# reproducing a preview runs the same bytes this job runs, which is the only
+# arrangement where the reproduction stays honest.
+
+on:
+  workflow_call:
+    inputs:
+      pull-request-number:
+        description: number of the pull request the preview belongs to
+        required: true
+        type: number
+      head-sha:
+        description: commit of the pull request to check out and record
+        required: true
+        type: string
+      template-path:
+        description: PaymentStack template to render from, relative to the caller's checkout
+        required: true
+        type: string
+      namespace:
+        description: namespace to apply the PreviewEnvironment to
+        required: true
+        type: string
+      ttl-minutes:
+        description: how long the operator should let the preview live
+        required: false
+        type: number
+        default: 60
+      images:
+        # Actions has no list input type, so the boundary carries one string and
+        # the step below expands it into repeated --image flags.
+        description: comma-separated name=tag pairs to pin the stack's images to
+        required: false
+        type: string
+        default: ''
+    secrets:
+      kubeconfig:
+        description: kubeconfig for the cluster the preview is created on
+        required: true
+    outputs:
+      environment-name:
+        description: name of the PreviewEnvironment that was applied
+        value: ${{ jobs.preview.outputs.environment-name }}
+      namespace:
+        description: namespace the PreviewEnvironment was applied to
+        value: ${{ jobs.preview.outputs.namespace }}
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    outputs:
+      environment-name: ${{ steps.preview.outputs.environment-name }}
+      namespace: ${{ steps.preview.outputs.namespace }}
+    steps:
+      # bosun takes the workspace root and the caller goes underneath it, which
+      # is the security-relevant half of this job. The caller's tree is a pull
+      # request's contents — untrusted — and it must never be an *ancestor* of
+      # bosun's module root: `go` searches parent directories for a go.work, so
+      # a root-level one committed by a pull request would redirect `go run
+      # ./cmd/preview-manifest` into that pull request's own code, executed here
+      # beside a live cluster credential. hack/preview-up.sh exports GOWORK=off
+      # for exactly this, and the layout means the hijack has nowhere to stand
+      # even if it did not.
+      #
+      # The order follows from the layout rather than the other way round.
+      # actions/checkout deletes the contents of its destination before it
+      # fetches, and only the root checkout deletes anything of the other's, so
+      # the repository that gets the root is the trusted one. Reorder these two
+      # steps and bosun's checkout wipes the caller's tree, the template is not
+      # found, and the job fails loudly — which is the failure mode to have.
+      #
+      # .caller's leading dot is load-bearing too: `go help packages` says path
+      # elements beginning with "." or "_" are ignored by the matcher, so a
+      # `./...` added to this job later cannot reach the pull request's code.
+      - name: check out bosun
+        uses: actions/checkout@v4
+        with:
+          repository: dz3ka/bosun
+          ref: ${{ github.job_workflow_sha }}
+          persist-credentials: false
+      - name: check out the calling repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head-sha }}
+          path: .caller
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          # bosun's module is the version source: it is the module that gets
+          # built, and the caller may not be a Go repository at all.
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      # Written from an environment variable rather than interpolated into the
+      # command: a secret spliced into a `run:` line is in the command itself,
+      # and anything that echoes commands — a stray `set -x` most of all —
+      # prints it. `install` creates the file empty at 0600 first, so the
+      # contents never exist at wider permissions than they end at.
+      - name: write kubeconfig
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          KUBECONFIG_CONTENTS: ${{ secrets.kubeconfig }}
+        run: |
+          set -euo pipefail
+          install -m 600 /dev/null "${KUBECONFIG}"
+          printf '%s' "${KUBECONFIG_CONTENTS}" >"${KUBECONFIG}"
+      - name: create preview environment
+        id: preview
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+          REPOSITORY: ${{ github.repository }}
+          PULL_REQUEST: ${{ inputs.pull-request-number }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          TEMPLATE_PATH: ${{ inputs.template-path }}
+          NAMESPACE: ${{ inputs.namespace }}
+          TTL_MINUTES: ${{ inputs.ttl-minutes }}
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -euo pipefail
+
+          # A caller writing the images input as a YAML block gets a multi-line
+          # string, and `read -ra` consumes the first line only: every override
+          # after it would be dropped, the job would report success, and the
+          # preview would run a stale image. Refused here rather than silently
+          # truncated.
+          if [[ "${IMAGES}" == *$'\n'* ]]; then
+            echo 'preview-environment: the images input must be one line of comma-separated name=tag pairs, not a multi-line value' >&2
+            exit 1
+          fi
+
+          # One --image per pair. Empty elements are skipped rather than passed
+          # on, which covers both the empty default and a caller's trailing
+          # comma; what a pair has to look like is the renderer's question.
+          image_flags=()
+          IFS=',' read -ra image_list <<<"${IMAGES}"
+          for image in ${image_list[@]+"${image_list[@]}"}; do
+            if [[ -n "${image}" ]]; then
+              image_flags+=(--image "${image}")
+            fi
+          done
+
+          # The step runs from bosun's module root, which is the workspace root
+          # — `go run ./cmd/preview-manifest` inside the script is relative to
+          # it — while the template lives in the caller's checkout below at
+          # .caller, so the template path is made absolute here rather than left
+          # relative to a directory it does not name.
+          name="$(./hack/preview-up.sh \
+            --repository "${REPOSITORY}" \
+            --pull-request "${PULL_REQUEST}" \
+            --head-sha "${HEAD_SHA}" \
+            --template "${GITHUB_WORKSPACE}/.caller/${TEMPLATE_PATH}" \
+            --namespace "${NAMESPACE}" \
+            --ttl-minutes "${TTL_MINUTES}" \
+            ${image_flags[@]+"${image_flags[@]}"})"
+
+          # The script prints kubectl's `-o name` form, resource/name; callers
+          # of this workflow want the bare name, and the resource kind is not
+          # theirs to have to strip.
+          echo "created ${name}"
+          echo "environment-name=${name##*/}" >>"${GITHUB_OUTPUT}"
+          echo "namespace=${NAMESPACE}" >>"${GITHUB_OUTPUT}"
+      # Even when the apply failed: the credential outlives the job otherwise,
+      # on a runner that may not be this job's alone.
+      - name: remove kubeconfig
+        if: always()
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+        run: rm -f "${KUBECONFIG}"
