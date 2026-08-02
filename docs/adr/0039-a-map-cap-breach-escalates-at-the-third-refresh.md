@@ -1,6 +1,6 @@
 # ADR-0039: A codebase-map cap breach escalates to a trim work package at the third refresh
 
-- **Status:** Accepted
+- **Status:** Accepted · amended in part by [ADR-0045](0045-the-map-cap-moves-to-575-lines.md)
 - **Date:** 2026-08-02
 - **Deciders:** Bogdan Dzekic
 

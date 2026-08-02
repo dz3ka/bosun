@@ -77,9 +77,10 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0036](0036-inline-paymentstackspec-template-and-a-ttl-in-whole-minutes.md) | A `PreviewEnvironment` carries a whole `PaymentStackSpec` inline, and a TTL in whole minutes | Accepted |
 | [0037](0037-the-preview-environments-stack-is-never-adopted.md) | The preview environment's stack is named `<env>--stack`, and is never adopted | Accepted · narrows 0024 in part |
 | [0038](0038-the-hard-tier-says-whether-a-warn-preceded-it.md) | The context guard's hard tier says whether a warn preceded it | Accepted · extends 0033 and 0011 |
-| [0039](0039-a-map-cap-breach-escalates-at-the-third-refresh.md) | A codebase-map cap breach escalates to a trim work package at the third refresh | Accepted |
+| [0039](0039-a-map-cap-breach-escalates-at-the-third-refresh.md) | A codebase-map cap breach escalates to a trim work package at the third refresh | Accepted · amended in part by 0045 |
 | [0040](0040-a-preview-is-applied-by-ci-and-never-committed-to-gitops.md) | A preview environment is applied directly by CI, and never committed to `config/gitops` | Accepted · narrows 0031 in part |
 | [0041](0041-pull-request-identity-is-the-name-and-two-annotations.md) | A pull request's identity lives in the preview's name and two annotations, not in the CRD | Accepted · upholds 0036 |
 | [0042](0042-the-ttl-and-the-adoption-refusal-are-proven-on-a-live-cluster.md) | Preview environments are verified in two tiers, and the second one is a live kind cluster | Accepted · confirms 0035 and 0037 live |
 | [0043](0043-the-untrusted-checkout-is-never-an-ancestor-of-bosuns-module-root.md) | The untrusted checkout is never an ancestor of bosun's module root | Accepted |
 | [0044](0044-the-render-disables-go-workspace-mode.md) | The render disables Go workspace mode | Accepted · extends 0043 |
+| [0045](0045-the-map-cap-moves-to-575-lines.md) | The codebase-map cap moves to ~575 lines, and ADR-0039's mechanism is untouched | Accepted · amends 0039 in part |

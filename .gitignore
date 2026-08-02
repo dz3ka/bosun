@@ -1,5 +1,6 @@
 # Compiled binaries and downloaded test assets
 /bin/
+/preview-manifest
 *.exe
 *.exe~
 *.dll
