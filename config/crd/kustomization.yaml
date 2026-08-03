@@ -2,8 +2,10 @@
 # conversion webhook, so there is nothing to patch a service name into.
 #
 # config/crd/vendor/ is deliberately NOT listed here. Those are pinned copies of
-# third-party CRDs (CloudNativePG, Redpanda) kept so envtest can validate the
-# objects this operator creates without their operators running. Listing them
+# third-party CRDs (CloudNativePG, Redpanda, Argo CD, External Secrets, and —
+# since M6 — Prometheus Operator's ServiceMonitor and PrometheusRule plus the
+# OpenTelemetry Operator's collector) kept so envtest can validate the objects
+# this operator creates without their operators running. Listing them
 # would make `make dev-install` apply a stale copy of someone else's CRD over
 # the real operator's on a live cluster — a silent downgrade of a resource this
 # repo does not own.

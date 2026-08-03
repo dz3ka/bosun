@@ -1,0 +1,87 @@
+{
+  "title": "ManagedApp",
+  "uid": "placeholder",
+  "schemaVersion": 39,
+  "editable": false,
+  "tags": ["bosun", "managedapp"],
+  "timezone": "browser",
+  "time": {"from": "now-6h", "to": "now"},
+  "templating": {
+    "list": [
+      {
+        "name": "namespace",
+        "type": "constant",
+        "label": "Namespace",
+        "hide": 2,
+        "query": "placeholder",
+        "current": {"value": "placeholder", "text": "placeholder"}
+      },
+      {
+        "name": "app",
+        "type": "constant",
+        "label": "App",
+        "hide": 2,
+        "query": "placeholder",
+        "current": {"value": "placeholder", "text": "placeholder"}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Up",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {"expr": "up{namespace=\"$namespace\", service=\"$app\"}", "legendFormat": "up"}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Error budget burn rate (fast: 1h/5m)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {"expr": "1 - avg_over_time(up{namespace=\"$namespace\", service=\"$app\"}[1h])", "legendFormat": "1h burn"},
+        {"expr": "1 - avg_over_time(up{namespace=\"$namespace\", service=\"$app\"}[5m])", "legendFormat": "5m burn"}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Error budget burn rate (slow: 1d/2h)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [
+        {"expr": "1 - avg_over_time(up{namespace=\"$namespace\", service=\"$app\"}[1d])", "legendFormat": "1d burn"},
+        {"expr": "1 - avg_over_time(up{namespace=\"$namespace\", service=\"$app\"}[2h])", "legendFormat": "2h burn"}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Scrape duration",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "targets": [
+        {"expr": "scrape_duration_seconds{namespace=\"$namespace\", service=\"$app\"}", "legendFormat": "duration"}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Scrape samples",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "targets": [
+        {"expr": "scrape_samples_scraped{namespace=\"$namespace\", service=\"$app\"}", "legendFormat": "samples"}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "SLO burn-rate alerts",
+      "type": "table",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "targets": [
+        {"expr": "ALERTS{namespace=\"$namespace\", alertname=~\"BosunManagedAppErrorBudget.*\"}", "legendFormat": "{{alertname}}"}
+      ]
+    }
+  ]
+}

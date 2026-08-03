@@ -33,6 +33,19 @@
 # readiness wait here would be a wait on operators this repository does not
 # install.
 #
+# The bareness is load-bearing rather than incidental, which is why scenarios (a)
+# and (b) run before anything else is installed. Every ManagedApp the stack
+# creates is applied *and* torn down on a cluster that serves no ServiceMonitor,
+# PrometheusRule or OpenTelemetryCollector kind, so the reconciler's missing-CRD
+# tolerance costs this script nothing to exercise. The teardown half it proves
+# outright: a DELETE of a kind the cluster does not serve, treated as an error
+# rather than as NotFound, leaves every app wedged in Terminating, and scenario
+# (a)'s wait for the environment to delete itself then times out. The apply half
+# is exercised but not asserted here — nothing below reads a ManagedApp's own
+# Ready condition — which is why it is an envtest case and not this script's.
+# Scenario (c) then installs those three CRDs — by file, still never through the
+# kustomize overlay — and proves the positive half on a cluster that serves them.
+#
 # Usage: hack/preview-e2e.sh
 # Run from the repository root; the paths below are relative to it, as they are
 # in the Makefile target that wraps this script. Takes a few minutes, most of it
@@ -64,7 +77,8 @@ readonly METRICS_ADDR='127.0.0.1:8080'
 usage() {
   echo 'usage: hack/preview-e2e.sh' >&2
   echo '       creates a kind cluster, runs the manager out-of-cluster against it,' >&2
-  echo '       proves TTL expiry and adoption refusal, and deletes the cluster' >&2
+  echo '       proves TTL expiry, adoption refusal and the observability objects,' >&2
+  echo '       and deletes the cluster' >&2
 }
 
 if [[ $# -gt 0 ]]; then
@@ -232,7 +246,10 @@ kind create cluster --name "${CLUSTER}" --wait 120s
 
 step 'installing the CRDs'
 # bosun's three, and deliberately not the vendored third-party ones (ADR-0023) —
-# the same apply `make dev-install` performs.
+# the same apply `make dev-install` performs. Three of them stay uninstalled on
+# purpose until scenario (c): the ServiceMonitor, PrometheusRule and
+# OpenTelemetryCollector CRDs go in later, by file, so scenarios (a) and (b)
+# below run on a cluster that has never heard of them.
 kubectl apply -k config/crd
 
 kubectl create namespace "${NAMESPACE}"
@@ -419,4 +436,79 @@ assert_equals "the owner references of the foreign ${stack}" "${owners_after}" "
 
 echo 'scenario (b): the foreign stack was left untouched and the environment reported the failure'
 
-step 'both scenarios passed'
+# --------------------------------------------------------------------------
+# Scenario (c): a ManagedApp's four observability objects are created, owned by
+# the CR, and collected with it.
+# --------------------------------------------------------------------------
+
+step 'installing the three vendored observability CRDs'
+# One `apply -f` per file, and deliberately never through config/crd/kustomization.yaml
+# (ADR-0023): that overlay is what `make dev-install` applies, and a developer who
+# runs it must not silently acquire three third-party CRDs bosun does not own.
+# Installed only here, after the two scenarios above have already spent a whole
+# run proving the operator converges without them.
+kubectl apply -f config/crd/vendor/monitoring.coreos.com_servicemonitors.yaml
+kubectl apply -f config/crd/vendor/monitoring.coreos.com_prometheusrules.yaml
+kubectl apply -f config/crd/vendor/opentelemetry.io_opentelemetrycollectors.yaml
+
+step 'scenario (c): a ManagedApp owns four observability objects and takes them with it'
+
+# A ManagedApp applied directly rather than through a stack or a preview: these
+# objects are the ManagedApp controller's, and routing the create through two
+# more reconcilers would only put distance between the assertion and its subject.
+readonly APP='observed'
+kubectl apply --namespace "${NAMESPACE}" -f - <<YAML
+apiVersion: platform.bosun.dev/v1alpha1
+kind: ManagedApp
+metadata:
+  name: ${APP}
+spec:
+  image: nginx:1.29-alpine
+  port: 80
+YAML
+
+# The UID, read once from the CR the apply just created. It is what the owner
+# references are compared against below, because it is what the garbage collector
+# resolves an owner by: a reference carrying the right name and a stale UID —
+# a CR deleted and recreated at the same name — points at nothing.
+app_uid="$(kubectl get --namespace "${NAMESPACE}" "managedapp/${APP}" -o 'jsonpath={.metadata.uid}')"
+[[ -n "${app_uid}" ]] || fail "read no UID back from managedapp/${APP}"
+
+# The three CRD-backed objects take the CR's own name; the dashboard ConfigMap is
+# the one owned object whose name is derived, since a ConfigMap at the app's own
+# name is the likeliest collision in a namespace.
+observability_objects=(
+  "servicemonitor/${APP}"
+  "prometheusrule/${APP}"
+  "opentelemetrycollector/${APP}"
+  "configmap/${APP}-dashboard"
+)
+
+for object in "${observability_objects[@]}"; do
+  wait_until 60 "${object} to be created" child_exists "${object}"
+
+  # The whole owner reference list against the single line it must be, exactly as
+  # scenario (a) reads the stack's, with the UID in it. A second entry fails too.
+  owners="$(kubectl get --namespace "${NAMESPACE}" "${object}" \
+    -o 'jsonpath={range .metadata.ownerReferences[*]}{.kind}/{.name}/{.uid}/{.controller}{"\n"}{end}')"
+  assert_equals "the owner references of ${object}" \
+    "${owners}" "ManagedApp/${APP}/${app_uid}/true"
+done
+
+# What is *not* asserted is as deliberate as what is. No Prometheus, no Grafana
+# and no OpenTelemetry Operator is installed on this cluster, so nothing scrapes
+# the ServiceMonitor, evaluates the PrometheusRule or injects the collector. The
+# claim under test is that the four objects are created, owned and collected —
+# never that telemetry flowed.
+step 'scenario (c): deleting the ManagedApp, whose finalizer holds the delete open until all four are gone'
+# --wait=false so the wait below is the assertion rather than kubectl's own: the
+# finalizer keeps the CR in Terminating until bosun has deleted every owned
+# object itself, so the CR outliving its objects is the property being read here.
+kubectl delete --namespace "${NAMESPACE}" "managedapp/${APP}" --wait=false
+
+kubectl wait --namespace "${NAMESPACE}" --for=delete \
+  "managedapp/${APP}" "${observability_objects[@]}" --timeout=120s
+
+echo 'scenario (c): all four observability objects were created, owned by the CR, and collected with it'
+
+step 'all three scenarios passed'

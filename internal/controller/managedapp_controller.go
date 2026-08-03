@@ -11,6 +11,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -177,8 +179,9 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// it is not a failure to report.
 		err = client.IgnoreNotFound(err)
 		if err != nil {
-			// Never an errors.Join, so no flattening: ensureFinalizer returns one
-			// wrapped error or nothing, exactly like ensureOwnedObjects below.
+			// Never an errors.Join, so no flattening: ensureFinalizer makes one write
+			// and returns one wrapped error or nothing, so its Error() is a single
+			// line already.
 			r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed, err.Error())
 		}
 		return ctrl.Result{}, err
@@ -186,7 +189,12 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	dep, ensureErr := r.ensureOwnedObjects(ctx, &app)
 	if ensureErr != nil {
-		r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed, ensureErr.Error())
+		// Flattened for the same reason tearDown's funnel above flattens: this error
+		// can be an errors.Join over the four observability applies, and Error()
+		// joins with "\n", which breaks the Events table in `kubectl describe` —
+		// in precisely the several-objects-rejected case this event exists to report.
+		r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed,
+			strings.ReplaceAll(ensureErr.Error(), "\n", "; "))
 	}
 
 	// ObservedGeneration and the conditions move together, so a reader never
@@ -272,10 +280,10 @@ func (r *ManagedAppReconciler) ensureFinalizer(ctx context.Context, app *platfor
 	return nil
 }
 
-// tearDown removes the Deployment and the Service, then takes bosun's finalizer
-// off so the API server can finish deleting the ManagedApp.
+// tearDown removes every object bosun owns for this ManagedApp, then takes
+// bosun's finalizer off so the API server can finish deleting the CR.
 //
-// One pass, with nothing to wait for. Neither owned kind carries a finalizer of
+// One pass, with nothing to wait for. No owned kind carries a finalizer of
 // its own and bosun never requests foreground propagation, so an accepted DELETE
 // means the object is already out of etcd — there is no interval to poll
 // through. A two-pass "delete, then wait until they are gone" protocol was
@@ -292,15 +300,28 @@ func (r *ManagedAppReconciler) tearDown(ctx context.Context, app *platformv1alph
 	log := logf.FromContext(ctx)
 	key := client.ObjectKeyFromObject(app)
 
-	// Both owned objects take the CR's own name and namespace (see
-	// ensureOwnedObjects), so a stub carrying nothing but the ObjectMeta is a
-	// complete DELETE request. Reading them first would only tell us whether the
-	// request is a no-op, which is what NotFound already says.
+	// Every owned object but the dashboard ConfigMap takes the CR's own name and
+	// namespace (see ensureOwnedObjects), so a stub carrying nothing but the
+	// ObjectMeta is a complete DELETE request. Reading them first would only tell
+	// us whether the request is a no-op, which is what NotFound already says.
 	objectMeta := metav1.ObjectMeta{Name: app.Name, Namespace: app.Namespace}
 
 	deleteOwned := func(kind string, obj client.Object) error {
 		err := r.Delete(ctx, obj)
-		if apierrors.IsNotFound(err) {
+
+		// A kind this cluster does not serve is success, exactly as NotFound is.
+		// Three of the six objects below are CRD-backed (ADR-0022), and on a
+		// cluster with neither prometheus-operator nor the OpenTelemetry Operator
+		// installed — `make dev-install` and hack/preview-e2e.sh both install
+		// bosun's three CRDs and nothing else — their DELETE comes back as a
+		// *meta.NoKindMatchError. That is not an APIStatus, so apierrors.IsNotFound
+		// says nothing about it, and treating it as a real error would return
+		// before RemoveFinalizer below and wedge every ManagedApp in Terminating
+		// for ever — cascading into the PaymentStack and PreviewEnvironment that
+		// wait on it. A kind the API server does not serve cannot be holding an
+		// object, which is the same statement NotFound makes. Precedent and
+		// wording: paymentstack_controller.go's phase two (ADR-0026).
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return nil
 		}
 		if err != nil {
@@ -314,12 +335,33 @@ func (r *ManagedAppReconciler) tearDown(ctx context.Context, app *platformv1alph
 		return nil
 	}
 
-	// errors.Join over both calls rather than returning on the first failure:
-	// both arguments are evaluated before the join, so a Deployment that will not
+	// The three CRD-backed objects have no Go type in this module (ADR-0022), so
+	// their stubs carry the GroupVersionKind explicitly — that plus the namespace
+	// and the name is a complete DELETE request, the shape
+	// paymentstack_controller.go's phase two already uses.
+	ownedStub := func(gvk schema.GroupVersionKind) *unstructured.Unstructured {
+		stub := &unstructured.Unstructured{}
+		stub.SetGroupVersionKind(gvk)
+		stub.SetNamespace(app.Namespace)
+		stub.SetName(app.Name)
+		return stub
+	}
+
+	// errors.Join over every call rather than returning on the first failure: all
+	// six arguments are evaluated before the join, so a Deployment that will not
 	// delete cannot stop the Service from being tried, nor hide its error.
 	if err := errors.Join(
 		deleteOwned("Deployment", &appsv1.Deployment{ObjectMeta: objectMeta}),
 		deleteOwned("Service", &corev1.Service{ObjectMeta: objectMeta}),
+		deleteOwned(serviceMonitorGVK.Kind, ownedStub(serviceMonitorGVK)),
+		deleteOwned(prometheusRuleGVK.Kind, ownedStub(prometheusRuleGVK)),
+		deleteOwned(otelCollectorGVK.Kind, ownedStub(otelCollectorGVK)),
+		// The one owned object that does not take the CR's own name, hence its own
+		// ObjectMeta: see dashboardConfigMapSuffix.
+		deleteOwned("ConfigMap", &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name:      dashboardConfigMapName(app),
+			Namespace: app.Namespace,
+		}}),
 	); err != nil {
 		// The finalizer stays on, which is the whole point of having one: the CR
 		// remains visible in Terminating and the rate limiter requeues. Removing
@@ -357,11 +399,18 @@ func (r *ManagedAppReconciler) tearDown(ctx context.Context, app *platformv1alph
 	return nil
 }
 
-// ensureOwnedObjects converges the Deployment and the Service, and returns the
-// live Deployment so the caller derives status from what the API server
-// recorded rather than from what was requested.
+// ensureOwnedObjects converges the six objects a ManagedApp owns — the
+// Deployment and the Service that run it, plus the ServiceMonitor,
+// PrometheusRule, dashboard ConfigMap and OpenTelemetryCollector that observe it
+// — and returns the live Deployment so the caller derives status from what the
+// API server recorded rather than from what was requested.
 //
-// Both objects are applied on every single pass, unconditionally. That is not a
+// The four observability objects carry no status conditions of their own, so
+// nothing about them is aggregated into the CR's status: they either applied or
+// they joined the returned error, which the existing Ready=False /
+// ReconcileFailed pair already reports.
+//
+// Every object is applied on every single pass, unconditionally. That is not a
 // missing optimisation: a server-side apply whose fields already match is a
 // PATCH the API server resolves to a no-op, leaving the resourceVersion where it
 // was and waking nobody's watch. Reading first and diffing by hand would be
@@ -388,9 +437,12 @@ func (r *ManagedAppReconciler) ensureOwnedObjects(
 	ctx context.Context,
 	app *platformv1alpha1.ManagedApp,
 ) (*appsv1.Deployment, error) {
-	// Both objects take the CR's name and namespace: one ManagedApp owns exactly
-	// one Deployment and one Service, so a derived name would only add a mapping
-	// to maintain and a collision to explain.
+	log := logf.FromContext(ctx)
+
+	// Every object but the dashboard ConfigMap takes the CR's name and namespace:
+	// one ManagedApp owns exactly one of each kind, so a derived name would only
+	// add a mapping to maintain and a collision to explain. The ConfigMap is the
+	// exception, and dashboardConfigMapSuffix says why.
 	key := client.ObjectKey{Name: app.Name, Namespace: app.Namespace}
 
 	depAC := desiredDeployment(app)
@@ -446,7 +498,90 @@ func (r *ManagedAppReconciler) ensureOwnedObjects(
 	}
 	r.recordOwnedObjectChange(ctx, app, "Service", key.Name, svcBefore, svcBeforeKnown, svcAfter)
 
-	return dep, nil
+	// The four observability objects, from here down. Their errors are joined
+	// rather than returned one by one, on ensureStackChildren's reasoning: a
+	// ServiceMonitor the API server rejects must not hide a PrometheusRule it
+	// rejected too, and the objects that did apply are still applied. The
+	// Deployment and the Service keep their early returns above, because a
+	// Deployment that could not be written is deriveConditions' one precondition
+	// and there is nothing to observe about an app that is not running.
+	var errs []error
+
+	// applyUnstructured converges one of the three CRD-backed objects. Unlike the
+	// two applies above it reads nothing first, and so announces nothing: a
+	// creation is narrated by comparing the resourceVersion before the apply with
+	// the one after, and here there is no before to compare.
+	//
+	// That silence is the design, not an omission. An unstructured Get is never
+	// served from the manager's cache — controller-runtime builds the manager's
+	// client with CacheOptions{Unstructured: false} — so a pre-read here would be
+	// three live API GETs on every reconcile of every ManagedApp, forever, bought
+	// for a log line and one event per object. recordOwnedObjectChange below
+	// declines that same cost for a stronger payoff (exactly narrating the two
+	// objects whose informers already exist), and these three are not watched at
+	// all. So they take the shape paymentstack_controller.go's applyChild already
+	// uses for unstructured children: applied unannounced, and narrated on delete
+	// only — a DELETE needs no pre-read to know it removed something.
+	applyUnstructured := func(obj *unstructured.Unstructured) error {
+		kind, name := obj.GetKind(), obj.GetName()
+
+		if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj),
+			client.FieldOwner(fieldManager), client.ForceOwnership); err != nil {
+			// A kind this cluster does not serve is not a failure to converge, for
+			// the reason tearDown's deleteOwned gives at length: bosun installs
+			// neither prometheus-operator nor the OpenTelemetry Operator, and
+			// without this branch every ManagedApp on such a cluster would sit
+			// Ready=False for ever over an object nobody asked the cluster to
+			// support. Logged rather than silent, because "your alerts are not
+			// being collected" is something an operator has to be able to find out
+			// — and at Info on every pass rather than once, since this controller
+			// keeps no state between passes and the fix (install the operator) is
+			// observable from the line stopping.
+			if meta.IsNoMatchError(err) {
+				log.Info("Owned object skipped: its CRD is not installed on this cluster",
+					"kind", kind, "name", name)
+				return nil
+			}
+			return fmt.Errorf("ensure %s %s/%s: %w", kind, app.Namespace, name, err)
+		}
+
+		return nil
+	}
+
+	errs = append(errs,
+		applyUnstructured(desiredServiceMonitor(app)),
+		applyUnstructured(desiredPrometheusRule(app)),
+		applyUnstructured(desiredOTelCollector(app)))
+
+	// The dashboard ConfigMap is core v1, so it takes the typed apply path
+	// (ADR-0013) like the Service, and gets no missing-CRD tolerance: its kind is
+	// served by every cluster that serves a ManagedApp at all, so a NoMatch here
+	// would be a fact about the cluster nobody should tolerate. It is also the
+	// one owned object whose build can fail before any request is made — the
+	// embedded dashboard is patched, not copied — and that failure is joined like
+	// any other rather than aborting the pass.
+	//
+	// It gets no pre-read either, and for a second reason on top of
+	// applyUnstructured's. ConfigMap is a typed kind nothing here Owns(), so a
+	// cache Get would not merely miss a cache — it would lazily *build* one,
+	// starting a LIST and WATCH over every ConfigMap in the cluster, and holding
+	// them all decoded in memory, to answer a question about one. Owns() on the
+	// kind is not the fix: it is the same cluster-wide watch plus a trigger.
+	// A label-selected ByObject cache would be, at the price of a manager-global
+	// read restriction that is invisible at every call site — and unreachable
+	// from a suite that drives this reconciler with an uncached client, so the
+	// restriction would be a production-only behaviour no test could pin.
+	cmAC, err := desiredDashboardConfigMap(app)
+	if err != nil {
+		errs = append(errs, err)
+	} else {
+		cmKey := client.ObjectKey{Name: dashboardConfigMapName(app), Namespace: app.Namespace}
+		if err := r.Apply(ctx, cmAC, client.FieldOwner(fieldManager), client.ForceOwnership); err != nil {
+			errs = append(errs, fmt.Errorf("ensure ConfigMap %s/%s: %w", app.Namespace, cmKey.Name, err))
+		}
+	}
+
+	return dep, errors.Join(errs...)
 }
 
 // pruneServicePorts replaces the live Service's whole port list with the single
@@ -504,6 +639,16 @@ func (r *ManagedAppReconciler) pruneServicePorts(
 // lookup, not an API call: the reconciler's client reads through the cache the
 // Owns() watches already populate.
 //
+// Which is the invariant every caller has to hold: call this only for a kind
+// SetupWithManager Owns(). "Cached" is a property of those kinds and of no
+// others — the name is a claim about the caller, not a promise the client can
+// keep. For an unstructured object the client falls straight through to a live
+// API GET, since the manager's client is built with
+// CacheOptions{Unstructured: false}; for any other typed kind it silently starts
+// a new informer, LISTing and WATCHing that kind cluster-wide for as long as the
+// process runs. Both costs are paid on every reconcile, and neither is visible
+// at the call site.
+//
 // The bool is false on a non-NotFound Get error and on nothing else. NotFound
 // returns ("", true) — "successfully determined that it is not there" is the
 // ordinary create path, and it is knowledge rather than ignorance. The
@@ -532,6 +677,13 @@ func (r *ManagedAppReconciler) cachedResourceVersion(
 // log volume is proportional to change rather than to watch traffic — an
 // operator's only way to tell a healthy controller from one trading writes with
 // another field manager is that the healthy one is quiet.
+//
+// It narrates the two watched objects and nothing else. The four observability
+// objects are silent on create, by the same accounting the deferred-fix note
+// below applies to the duplicate log line: their `before` would have to be
+// bought with an uncached read on every pass forever, and a creation announced
+// once is not worth that. Their *deletes* are still narrated in full — a DELETE
+// reports whether it removed something without being asked twice.
 //
 // Server-side apply returns no OperationResult, so the signal is the pair of
 // resourceVersions around the apply: an empty `before` means the object was not

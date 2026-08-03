@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	platformv1alpha1 "github.com/dz3ka/bosun/api/v1alpha1"
 )
@@ -125,24 +126,30 @@ func stackChildLabelsMap(name string) map[string]any {
 }
 
 // ownerReferenceMap is the unstructured twin of ownerReference, field for field:
-// the stack as the single controlling owner, blocking its own deletion until the
-// child is reaped. It exists because the two third-party children are built as
-// maps, and a metav1.OwnerReference dropped into one would be a Go struct where
-// the unstructured rules require a map[string]any.
+// the named owner as the single controlling owner, blocking its own deletion
+// until the child is reaped. It exists because the third-party children in this
+// file and the four observability children in managedapp_objects.go are all
+// built as maps, and a metav1.OwnerReference dropped into one would be a Go
+// struct where the unstructured rules require a map[string]any.
+//
+// kind and name are taken rather than a typed owner, so this one function
+// serves both files' owner kinds (PaymentStack here, ManagedApp there) instead
+// of a second copy differing only in the literal "ManagedApp"/"PaymentStack"
+// string and the field it reads the name from.
 //
 // The UID is converted explicitly. types.UID is a defined string type, which
 // runtime.DeepCopyJSON rejects just as firmly as an int32 would.
-func ownerReferenceMap(stack *platformv1alpha1.PaymentStack) map[string]any {
-	gvk := platformv1alpha1.SchemeGroupVersion.WithKind("PaymentStack")
+func ownerReferenceMap(kind, name string, uid types.UID) map[string]any {
+	gvk := platformv1alpha1.SchemeGroupVersion.WithKind(kind)
 
 	return map[string]any{
 		"apiVersion": gvk.GroupVersion().String(),
 		"kind":       gvk.Kind,
-		"name":       stack.Name,
+		"name":       name,
 		// The garbage collector resolves an owner by UID, not by name: an owner
 		// reference carrying the wrong one points at nothing and its objects are
 		// never reaped.
-		"uid":                string(stack.UID),
+		"uid":                string(uid),
 		"controller":         true,
 		"blockOwnerDeletion": true,
 	}
@@ -234,7 +241,7 @@ func desiredCNPGCluster(stack *platformv1alpha1.PaymentStack) *unstructured.Unst
 			"name":            name,
 			"namespace":       stack.Namespace,
 			"labels":          stackChildLabelsMap(name),
-			"ownerReferences": []any{ownerReferenceMap(stack)},
+			"ownerReferences": []any{ownerReferenceMap("PaymentStack", stack.Name, stack.UID)},
 		},
 		"spec": map[string]any{
 			// int64, not int32: unstructured content is JSON-shaped, and any
@@ -276,7 +283,7 @@ func desiredTopic(stack *platformv1alpha1.PaymentStack, t platformv1alpha1.Payme
 			"name":            name,
 			"namespace":       stack.Namespace,
 			"labels":          stackChildLabelsMap(name),
-			"ownerReferences": []any{ownerReferenceMap(stack)},
+			"ownerReferences": []any{ownerReferenceMap("PaymentStack", stack.Name, stack.UID)},
 		},
 		"spec": map[string]any{
 			"cluster": map[string]any{

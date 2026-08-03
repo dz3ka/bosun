@@ -18,14 +18,27 @@ references) complete — a `ManagedApp` now runs something, cleans up after itse
 when deleted, composes into a stack, and is delivered per environment from this
 repository. M4b adds an External Secrets pair that holds references and no
 credential; it renders and is admitted by an API server in envtest, and it is
-synced by nothing (see the rotation runbook below).**
-Applying one produces a Deployment and a Service the operator owns, and the CR
-reports back what became of them: `observedGeneration` plus `Ready` and
-`Progressing` conditions on the status subresource (PRD F4), with Events on the
-transitions worth reading in `kubectl describe` — `Created` per owned object,
+synced by nothing (see the rotation runbook below). M6 adds the observability
+golden path: every `ManagedApp` now owns four more objects that say how it is to
+be watched — a `ServiceMonitor`, a `PrometheusRule` of burn-rate alerts, an
+`OpenTelemetryCollector` sidecar and a generated Grafana dashboard `ConfigMap`.**
+Applying one produces those six objects, all owned by the CR, and the CR
+reports back what became of the workload: `observedGeneration` plus `Ready` and
+`Progressing` conditions on the status subresource (PRD F4) — read off the
+Deployment alone, because none of the other five carries a status there would be
+anything to aggregate from — with Events on the transitions worth reading in
+`kubectl describe`: `Created` for the Deployment and the Service,
 `Available` whenever it reaches its desired replicas, `ReconcileFailed` when a
 write does not land, and `Deleted` per owned object during teardown. The `Port`
 spec field arrived with them, since a Service has to publish something.
+
+Three of the four observability objects are also the three bosun will not insist
+a cluster serves — every one of them CRD-backed, which the dashboard `ConfigMap`
+is not. Nothing here installs prometheus-operator or the OpenTelemetry Operator,
+so on a cluster without their CRDs those three third-party kinds are skipped
+rather than failed — one Info log line per skipped object per reconcile pass, which
+stops the day the operator is installed. A `ManagedApp` on a bare kind cluster
+therefore still reaches `Ready=True`.
 
 What "owns" means here is per-field, and narrower than it sounds. Every write to
 an owned object is a server-side apply under the field manager
@@ -43,11 +56,23 @@ The claim, field for field. On the Deployment: `metadata.name`,
 `managed-by`), one controller owner reference, `spec.replicas`,
 `spec.selector.matchLabels` and `spec.template.metadata.labels` — those same two
 labels — and one container, the entry named `app`, and within it only `name`,
-`image` and a single `ports` entry of `containerPort` and `protocol: TCP`. On
-the Service: `metadata.name`, `metadata.namespace`, the same two labels, one
+`image` and a single `ports` entry of `containerPort` and `protocol: TCP`; plus,
+since M6, one annotation on the pod template, `sidecar.opentelemetry.io/inject`,
+naming the collector below. On the Service: `metadata.name`,
+`metadata.namespace`, the same two labels, one
 owner reference, `spec.selector` (the same two labels again) and one `spec.ports`
 entry of `port`, `targetPort` and `protocol: TCP`. Nothing else is claimed — no
 `strategy`, no `resources`, no `restartPolicy`, no `spec.type`, no `clusterIP`.
+
+The four observability objects are claimed differently, and more simply: bosun
+writes them **whole**. The `ServiceMonitor`, the `PrometheusRule` and the
+`OpenTelemetryCollector` sit at the CR's own name; the dashboard `ConfigMap` sits
+at `<name>-dashboard`, because a ConfigMap at the app's own name is the likeliest
+collision in a namespace and force-ownership would seize it silently. Each
+carries the same two labels — the ConfigMap a third, `grafana_dashboard: "1"`,
+which is what a Grafana sidecar picks up on — one controller owner reference, and
+every field of its spec: bosun generates all of it, so there is no field on them
+a human is expected to set and none to leave alone.
 
 Bosun *forces* ownership of everything on that list, so a competing manager's
 edit to a claimed field is reverted on the next reconcile. That is the drift
@@ -186,7 +211,7 @@ so the spec grows a field at the milestone that honours it, not before.
 | `api/v1alpha1/` | present | `ManagedApp` types, validation markers, scheme registration, generated deepcopy |
 | `cmd/` | present | manager binary: logging, scheme, controller registration, metrics and health probes |
 | `config/crd/` | present | generated CRD manifest + kustomize overlay applied by `make dev-install` |
-| `config/crd/vendor/` | present | third-party CRDs vendored verbatim for envtest (CNPG, Redpanda, Argo CD `Application`, External Secrets) — deliberately not in the overlay |
+| `config/crd/vendor/` | present | third-party CRDs vendored verbatim for envtest (CNPG, Redpanda, Argo CD `Application`, External Secrets, prometheus-operator, OpenTelemetry Operator) — deliberately not in the overlay |
 | `config/gitops/` | present | GitOps delivery: environment-neutral base, `envs/dev` and `envs/stage` overlays, Argo CD app-of-apps |
 | `config/samples/` | present | one `ManagedApp` that exercises server-side defaulting |
 | `internal/controller/` | present | `ManagedApp` reconciler: server-side apply of the owned Deployment/Service, Ready/Progressing conditions, events |
@@ -568,9 +593,9 @@ make preview-e2e     # its own kind cluster, deleted on exit; minutes, not secon
 ```
 
 It creates a cluster of its own (never the `dev-*` one), installs bosun's three
-CRDs, runs the manager out-of-cluster against it, and proves the two claims
-envtest structurally cannot — because envtest starts no controller-manager and
-its clock is a field a test writes:
+CRDs, runs the manager out-of-cluster against it, and proves three claims —
+the first two of which envtest structurally cannot make, because envtest starts
+no controller-manager and its clock is a field a test writes:
 
 1. a one-minute TTL **actually elapses**, the environment deletes itself, its
    child `PaymentStack` goes with it, and an `Expired` event is left behind;
@@ -579,13 +604,62 @@ its clock is a field a test writes:
    foreign object's `.spec` and `.ownerReferences` byte-identical afterwards
    ([ADR-0037](docs/adr/0037-the-preview-environments-stack-is-never-adopted.md)).
    Deleting the guard branch was checked to make this scenario fail.
+3. a `ManagedApp` really does own its **four** observability objects on a cluster
+   that serves their kinds: the three vendored CRDs are installed *after* the two
+   scenarios above — by file, never through the kustomize overlay (ADR-0023) —
+   and a `ManagedApp` applied then produces a `ServiceMonitor`, a
+   `PrometheusRule`, an `OpenTelemetryCollector` and a dashboard `ConfigMap`,
+   each carrying the CR's own UID as its controlling owner, all four gone once
+   the CR is deleted. That ordering is not cosmetic: scenarios 1 and 2 spend a
+   whole run applying and tearing down `ManagedApp`s on a cluster that has never
+   heard of those kinds, which exercises the missing-CRD tolerance at no extra
+   cost — and proves its teardown half outright, since a `DELETE` of an unserved
+   kind treated as an error would wedge every app in `Terminating` and time
+   scenario 1 out.
 
-Expect `Progressing=True` / `Ready=False` throughout, and do not debug it: only
-bosun's CRDs are installed, so the stack's CloudNativePG and Redpanda children
-have nowhere to go ([ADR-0023](docs/adr/0023-vendored-third-party-crds-outside-the-kustomize-overlay.md)).
+Nothing in scenario 3 asserts that telemetry *flowed*, and nothing can: no
+Prometheus, no Grafana and no OpenTelemetry Operator is installed, so the bar is
+that the objects are created, owned and torn down correctly.
+
+Expect `Progressing=True` / `Ready=False` throughout scenarios 1 and 2, and do
+not debug it: only bosun's CRDs are installed there, so the stack's CloudNativePG
+and Redpanda children have nowhere to go ([ADR-0023](docs/adr/0023-vendored-third-party-crds-outside-the-kustomize-overlay.md)).
 The e2e waits out a real minute of wall clock, which is a **knowing exception**
 to this repo's no-sleeps-in-tests rule, scoped to acceptance runs only — a fake
 clock cannot prove a deadline fires in a real cluster.
+
+## SLO burn-rate alerts
+
+Every `ManagedApp` owns a `PrometheusRule` carrying two multi-window burn-rate
+alerts against a **99.5% availability objective** (an error budget of 0.005), in
+the Google SRE workbook's standard shape.
+`BosunManagedAppErrorBudgetFastBurn` is `severity: page` and fires when the
+budget burns at over **14.4×** on *both* the 1h and the 5m window;
+`BosunManagedAppErrorBudgetSlowBurn` is `severity: ticket`, at over **3×** on
+*both* the 1d and the 2h window. The second window in each pair is what tells a
+real incident — where both windows agree — from a blip the long window alone
+would drag an alert through for hours after it had passed.
+
+What the two measure is narrower than "availability", deliberately: both are
+built from `up{namespace=…, service=…}`, which is *target up* and not request
+success. A `ManagedApp` emits no request metrics for bosun to divide, and an SLO
+computed from a metric the application does not produce would be a number rather
+than a measurement. That series' label pair is produced by prometheus-operator's
+own relabeling of the owned `ServiceMonitor` and is **unverified** — no
+Prometheus runs anywhere in this repository to confirm it.
+
+**Nothing routes these alerts.** There is no Alertmanager here, no receiver and
+no silence policy, so an alert that fires is visible in a Prometheus UI and
+nowhere else, and `severity: page` labels a rule for a routing layer this
+repository does not have. This section is the `runbook_url` both rules point at,
+and the whole of that runbook today is: the target stopped answering `/metrics`
+on the port the `ManagedApp` publishes — look at the Deployment and the Service
+the same CR owns, in that order. The first query to run is the series both
+alerts are built from, `up{namespace="<namespace>", service="<name>"}`: a `0`
+says the target is scraped and down, while no series at all says nothing is
+scraping it, which is a `ServiceMonitor` question rather than an outage. The
+escalation path is out of band — with nothing here routing anything, it is
+whoever owns the cluster.
 
 ## Repository layout
 

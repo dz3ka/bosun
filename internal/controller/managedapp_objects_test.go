@@ -10,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
@@ -292,6 +293,15 @@ func TestDeriveConditionsTreatsNilDeploymentReplicasAsOne(t *testing.T) {
 
 // The message is the only place the operator explains itself to `kubectl
 // describe`, so the failing case must carry the underlying error's text.
+//
+// It must also not name the objects it failed on, which is why the prefix is
+// asserted here rather than left as prose. A ManagedApp owns six objects since
+// M6 — the Deployment, the Service, a ServiceMonitor, a PrometheusRule, a
+// dashboard ConfigMap and an OpenTelemetryCollector — so the message this
+// milestone inherited ("failed to ensure the Deployment and Service") was a
+// statement `kubectl describe` would print while the real failure was one of
+// the other four. The wrapped error underneath names the object; the prefix
+// names the job.
 func TestDeriveConditionsReportsTheEnsureError(t *testing.T) {
 	errEnsure := errors.New("connection refused")
 
@@ -300,6 +310,10 @@ func TestDeriveConditionsReportsTheEnsureError(t *testing.T) {
 	ready := conditionByType(t, got, platformv1alpha1.ConditionReady)
 	if !strings.Contains(ready.Message, errEnsure.Error()) {
 		t.Errorf("Ready message = %q, want it to contain %q", ready.Message, errEnsure.Error())
+	}
+	if !strings.HasPrefix(ready.Message, "failed to ensure the app's owned objects") {
+		t.Errorf("Ready message = %q, want it to open by naming the whole owned set: "+
+			"a message naming two of the six objects is false for the other four", ready.Message)
 	}
 }
 
@@ -451,6 +465,9 @@ func TestDesiredDeploymentClaimsExactlyItsOwnFields(t *testing.T) {
 					"labels": {
 						"app.kubernetes.io/name": "checkout",
 						"app.kubernetes.io/managed-by": "bosun"
+					},
+					"annotations": {
+						"sidecar.opentelemetry.io/inject": "checkout"
 					}
 				},
 				"spec": {
@@ -851,5 +868,369 @@ func TestSelectorLabelsReturnsAFreshMap(t *testing.T) {
 
 	if got := selectorLabels(app)["app.kubernetes.io/name"]; got != app.Name {
 		t.Errorf("app.kubernetes.io/name = %q, want %q", got, app.Name)
+	}
+}
+
+// TestDesiredDeploymentAnnotatesThePodTemplateForOTelInjection is a narrower
+// check than the golden document above, pinning the claim by name rather than
+// by whole-document shape: the value is app.Name, never "true", since a
+// namespace here holds one collector per ManagedApp.
+func TestDesiredDeploymentAnnotatesThePodTemplateForOTelInjection(t *testing.T) {
+	app := sampleAppWithUID()
+
+	got := desiredDeployment(app).Spec.Template.Annotations
+	want := map[string]string{"sidecar.opentelemetry.io/inject": "checkout"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("pod template annotations = %v, want %v", got, want)
+	}
+}
+
+func TestDesiredServiceMonitorClaimsExactlyItsOwnFields(t *testing.T) {
+	// targetPort, not port: bosun's Service port is deliberately unnamed
+	// (ADR-0013), so a ServiceMonitor naming a port would never match it.
+	want := `{
+		"apiVersion": "monitoring.coreos.com/v1",
+		"kind": "ServiceMonitor",
+		"metadata": {
+			"name": "checkout",
+			"namespace": "default",
+			"labels": {
+				"app.kubernetes.io/name": "checkout",
+				"app.kubernetes.io/managed-by": "bosun"
+			},
+			"ownerReferences": [{
+				"apiVersion": "platform.bosun.dev/v1alpha1",
+				"kind": "ManagedApp",
+				"name": "checkout",
+				"uid": "` + sampleAppUID + `",
+				"controller": true,
+				"blockOwnerDeletion": true
+			}]
+		},
+		"spec": {
+			"selector": {
+				"matchLabels": {
+					"app.kubernetes.io/name": "checkout",
+					"app.kubernetes.io/managed-by": "bosun"
+				}
+			},
+			"endpoints": [{
+				"targetPort": 9090,
+				"path": "/metrics",
+				"interval": "30s"
+			}]
+		}
+	}`
+
+	checkAppliedFields(t, desiredServiceMonitor(sampleAppWithUID()), want)
+}
+
+// The alert expressions are pinned verbatim: they encode the milestone's
+// numeric SLO decision (99.5% objective, 14.4x/3x burn multipliers), and a
+// paraphrase that reads the same to a human could silently change the number
+// Prometheus evaluates.
+func TestDesiredPrometheusRuleAlertsAreVerbatim(t *testing.T) {
+	app := sampleAppWithUID()
+
+	rule := desiredPrometheusRule(app)
+	groups, found, err := unstructured.NestedSlice(rule.Object, "spec", "groups")
+	if !found || err != nil || len(groups) != 1 {
+		t.Fatalf("spec.groups = %v (found=%v, err=%v), want exactly one group", groups, found, err)
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("spec.groups[0] is a %T, want an object", groups[0])
+	}
+	if got, want := group["name"], "bosun-managedapp-checkout-slo"; got != want {
+		t.Errorf("spec.groups[0].name = %v, want %q", got, want)
+	}
+
+	rules, ok := group["rules"].([]any)
+	if !ok || len(rules) != 2 {
+		t.Fatalf("spec.groups[0].rules = %v, want exactly two rules", group["rules"])
+	}
+
+	tests := []struct {
+		alert        string
+		wantExpr     string
+		wantFor      string
+		wantSeverity string
+	}{
+		{
+			alert:        "BosunManagedAppErrorBudgetFastBurn",
+			wantExpr:     `(1 - avg_over_time(up{namespace="default", service="checkout"}[1h])) > (14.4*0.005) and (1 - avg_over_time(up{namespace="default", service="checkout"}[5m])) > (14.4*0.005)`,
+			wantFor:      "2m",
+			wantSeverity: "page",
+		},
+		{
+			alert:        "BosunManagedAppErrorBudgetSlowBurn",
+			wantExpr:     `(1 - avg_over_time(up{namespace="default", service="checkout"}[1d])) > (3*0.005) and (1 - avg_over_time(up{namespace="default", service="checkout"}[2h])) > (3*0.005)`,
+			wantFor:      "15m",
+			wantSeverity: "ticket",
+		},
+	}
+
+	for i, tc := range tests {
+		ruleEntry, ok := rules[i].(map[string]any)
+		if !ok {
+			t.Fatalf("rules[%d] is a %T, want an object", i, rules[i])
+		}
+		if got := ruleEntry["alert"]; got != tc.alert {
+			t.Errorf("rules[%d].alert = %v, want %q", i, got, tc.alert)
+		}
+		if got := ruleEntry["expr"]; got != tc.wantExpr {
+			t.Errorf("rules[%d].expr =\n%v\nwant\n%v", i, got, tc.wantExpr)
+		}
+		if got := ruleEntry["for"]; got != tc.wantFor {
+			t.Errorf("rules[%d].for = %v, want %q", i, got, tc.wantFor)
+		}
+		labels, ok := ruleEntry["labels"].(map[string]any)
+		if !ok {
+			t.Fatalf("rules[%d].labels is a %T, want an object", i, ruleEntry["labels"])
+		}
+		if got := labels["severity"]; got != tc.wantSeverity {
+			t.Errorf("rules[%d].labels.severity = %v, want %q", i, got, tc.wantSeverity)
+		}
+		if got := labels["app.kubernetes.io/name"]; got != app.Name {
+			t.Errorf("rules[%d].labels[app.kubernetes.io/name] = %v, want %q", i, got, app.Name)
+		}
+		if got := labels["app.kubernetes.io/managed-by"]; got != managedByLabelValue {
+			t.Errorf("rules[%d].labels[app.kubernetes.io/managed-by] = %v, want %q", i, got, managedByLabelValue)
+		}
+		annotations, ok := ruleEntry["annotations"].(map[string]any)
+		if !ok {
+			t.Fatalf("rules[%d].annotations is a %T, want an object", i, ruleEntry["annotations"])
+		}
+		for _, key := range []string{"summary", "description", "runbook_url"} {
+			if s, ok := annotations[key].(string); !ok || s == "" {
+				t.Errorf("rules[%d].annotations[%q] = %v, want a non-empty string", i, key, annotations[key])
+			}
+		}
+	}
+
+	ownerRefs, found, err := unstructured.NestedSlice(rule.Object, "metadata", "ownerReferences")
+	if !found || err != nil || len(ownerRefs) != 1 {
+		t.Fatalf("metadata.ownerReferences = %v (found=%v, err=%v), want exactly one", ownerRefs, found, err)
+	}
+	owner, ok := ownerRefs[0].(map[string]any)
+	if !ok {
+		t.Fatalf("ownerReferences[0] is a %T, want an object", ownerRefs[0])
+	}
+	if got := owner["uid"]; got != sampleAppUID {
+		t.Errorf("ownerReferences[0].uid = %v, want %q", got, sampleAppUID)
+	}
+	if got, ok := owner["controller"].(bool); !ok || !got {
+		t.Errorf("ownerReferences[0].controller = %v, want true", owner["controller"])
+	}
+	if got, ok := owner["blockOwnerDeletion"].(bool); !ok || !got {
+		t.Errorf("ownerReferences[0].blockOwnerDeletion = %v, want true", owner["blockOwnerDeletion"])
+	}
+}
+
+func TestDesiredOTelCollectorClaimsExactlyItsOwnFields(t *testing.T) {
+	// processors is absent entirely: the batch processor was explicitly
+	// deferred, and a full-document comparison is what catches its return.
+	want := `{
+		"apiVersion": "opentelemetry.io/v1beta1",
+		"kind": "OpenTelemetryCollector",
+		"metadata": {
+			"name": "checkout",
+			"namespace": "default",
+			"labels": {
+				"app.kubernetes.io/name": "checkout",
+				"app.kubernetes.io/managed-by": "bosun"
+			},
+			"ownerReferences": [{
+				"apiVersion": "platform.bosun.dev/v1alpha1",
+				"kind": "ManagedApp",
+				"name": "checkout",
+				"uid": "` + sampleAppUID + `",
+				"controller": true,
+				"blockOwnerDeletion": true
+			}]
+		},
+		"spec": {
+			"mode": "sidecar",
+			"config": {
+				"receivers": {
+					"otlp": {
+						"protocols": {
+							"grpc": {"endpoint": "localhost:4317"},
+							"http": {"endpoint": "localhost:4318"}
+						}
+					}
+				},
+				"exporters": {
+					"debug": {"verbosity": "basic"}
+				},
+				"service": {
+					"pipelines": {
+						"traces":  {"receivers": ["otlp"], "exporters": ["debug"]},
+						"metrics": {"receivers": ["otlp"], "exporters": ["debug"]},
+						"logs":    {"receivers": ["otlp"], "exporters": ["debug"]}
+					}
+				}
+			}
+		}
+	}`
+
+	checkAppliedFields(t, desiredOTelCollector(sampleAppWithUID()), want)
+}
+
+func TestDashboardConfigMapName(t *testing.T) {
+	app := sampleApp()
+	if got, want := dashboardConfigMapName(app), "checkout-dashboard"; got != want {
+		t.Errorf("dashboardConfigMapName() = %q, want %q", got, want)
+	}
+}
+
+// dashboardUID must be deterministic (the same app always yields the same
+// uid, so a reconcile never churns it), fit Grafana's 40-character cap, and
+// contain no dot — the one character a ManagedApp name may legally carry
+// (containerName's comment explains why) that a Grafana uid may not.
+func TestDashboardUID(t *testing.T) {
+	dotted := sampleApp()
+	dotted.Name = "checkout.eu"
+
+	first := dashboardUID(dotted)
+	second := dashboardUID(dotted)
+	if first != second {
+		t.Errorf("dashboardUID() is not deterministic: %q then %q", first, second)
+	}
+	if len(first) > 40 {
+		t.Errorf("dashboardUID() = %q, length %d exceeds Grafana's 40-character cap", first, len(first))
+	}
+	if strings.Contains(first, ".") {
+		t.Errorf("dashboardUID() = %q, want no \".\" even though the app name %q has one", first, dotted.Name)
+	}
+
+	other := sampleApp()
+	other.Name = "checkout-eu"
+	if dashboardUID(dotted) == dashboardUID(other) {
+		t.Errorf("dashboardUID() collided for distinct app names %q and %q", dotted.Name, other.Name)
+	}
+}
+
+func TestDesiredDashboardConfigMap(t *testing.T) {
+	app := sampleAppWithUID()
+
+	cm, err := desiredDashboardConfigMap(app)
+	if err != nil {
+		t.Fatalf("desiredDashboardConfigMap() failed: %v", err)
+	}
+
+	if cm.Name == nil || *cm.Name != "checkout-dashboard" {
+		t.Errorf("name = %v, want %q", cm.Name, "checkout-dashboard")
+	}
+	wantLabels := map[string]string{
+		"app.kubernetes.io/name":       "checkout",
+		"app.kubernetes.io/managed-by": "bosun",
+		"grafana_dashboard":            "1",
+	}
+	if !reflect.DeepEqual(cm.Labels, wantLabels) {
+		t.Errorf("labels = %v, want %v", cm.Labels, wantLabels)
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID == nil || *cm.OwnerReferences[0].UID != app.UID {
+		t.Errorf("ownerReferences = %v, want exactly one owning %q", cm.OwnerReferences, app.UID)
+	}
+	if cm.OwnerReferences[0].Controller == nil || !*cm.OwnerReferences[0].Controller {
+		t.Errorf("ownerReferences[0].controller = %v, want true", cm.OwnerReferences[0].Controller)
+	}
+	if cm.OwnerReferences[0].BlockOwnerDeletion == nil || !*cm.OwnerReferences[0].BlockOwnerDeletion {
+		t.Errorf("ownerReferences[0].blockOwnerDeletion = %v, want true", cm.OwnerReferences[0].BlockOwnerDeletion)
+	}
+	rendered, ok := cm.Data["checkout.json"]
+	if !ok {
+		t.Fatalf("data has no %q key; got keys %v", "checkout.json", cm.Data)
+	}
+	if !json.Valid([]byte(rendered)) {
+		t.Errorf("data[%q] is not valid JSON: %s", "checkout.json", rendered)
+	}
+}
+
+// TestRenderDashboardCarriesTheAppsIdentity checks that the app's identity
+// lands in the title and the uid, and that the output is valid JSON a real
+// Grafana would accept as a dashboard. It does not exercise the
+// injection-proof claim in renderDashboard's own comment, which rests on the
+// API server's DNS-1123 validation of app.Name and app.Namespace rather than
+// on anything this package does.
+func TestRenderDashboardCarriesTheAppsIdentity(t *testing.T) {
+	app := sampleApp()
+
+	raw, err := renderDashboard(app)
+	if err != nil {
+		t.Fatalf("renderDashboard() failed: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("renderDashboard() output is not valid JSON (%v): %s", err, raw)
+	}
+
+	if got, want := doc["uid"], dashboardUID(app); got != want {
+		t.Errorf("uid = %v, want %q", got, want)
+	}
+	title, ok := doc["title"].(string)
+	if !ok || !strings.Contains(title, app.Name) || !strings.Contains(title, app.Namespace) {
+		t.Errorf("title = %v, want it to name both %q and %q", doc["title"], app.Namespace, app.Name)
+	}
+}
+
+// TestRenderDashboardPatchesTemplateVariablesByName pins down which value each
+// hidden constant variable carries, keyed by the variable's own name rather
+// than by its position in templating.list. Every panel's PromQL references
+// $namespace and $app textually, so transposing the two would leave a
+// dashboard that still renders, still parses and still passes every other
+// assertion here while querying nothing — a failure only a by-name check sees.
+func TestRenderDashboardPatchesTemplateVariablesByName(t *testing.T) {
+	app := sampleApp()
+
+	raw, err := renderDashboard(app)
+	if err != nil {
+		t.Fatalf("renderDashboard() failed: %v", err)
+	}
+
+	var doc struct {
+		Templating struct {
+			List []struct {
+				Name    string `json:"name"`
+				Query   string `json:"query"`
+				Current struct {
+					Value string `json:"value"`
+					Text  string `json:"text"`
+				} `json:"current"`
+			} `json:"list"`
+		} `json:"templating"`
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("renderDashboard() output is not valid JSON (%v): %s", err, raw)
+	}
+
+	want := map[string]string{
+		"namespace": app.Namespace,
+		"app":       app.Name,
+	}
+	seen := map[string]bool{}
+	for _, variable := range doc.Templating.List {
+		wantValue, expected := want[variable.Name]
+		if !expected {
+			continue
+		}
+		seen[variable.Name] = true
+
+		if variable.Query != wantValue {
+			t.Errorf("templating variable %q: query = %q, want %q", variable.Name, variable.Query, wantValue)
+		}
+		if variable.Current.Value != wantValue {
+			t.Errorf("templating variable %q: current.value = %q, want %q", variable.Name, variable.Current.Value, wantValue)
+		}
+		if variable.Current.Text != wantValue {
+			t.Errorf("templating variable %q: current.text = %q, want %q", variable.Name, variable.Current.Text, wantValue)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("rendered dashboard has no templating variable named %q", name)
+		}
 	}
 }

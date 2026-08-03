@@ -6,12 +6,17 @@
 package controller
 
 import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	appsv1ac "k8s.io/client-go/applyconfigurations/apps/v1"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
@@ -48,6 +53,33 @@ const (
 	// Deployment's selector, which is immutable after creation — changing this
 	// string orphans every existing Deployment.
 	managedByLabelValue = "bosun"
+
+	// otelSidecarInjectAnnotation is read by the OpenTelemetry Operator's pod
+	// webhook off the pod template; its value names the OpenTelemetryCollector to
+	// inject as a sidecar. The value is the collector's own name and never
+	// "true": "true" is only unambiguous when a namespace holds exactly one
+	// collector, and here a namespace holds one per ManagedApp.
+	otelSidecarInjectAnnotation = "sidecar.opentelemetry.io/inject"
+
+	// dashboardConfigMapSuffix names the dashboard ConfigMap apart from the
+	// Deployment and Service, which reuse app.Name outright. A single dash, not
+	// the PaymentStack "--" rule: this ConfigMap is not a stack child. Deployment
+	// and Service can safely claim app.Name because a user is unlikely to have
+	// pre-created either kind at that name, but a ConfigMap at the app's own name
+	// is the most likely collision in the namespace, and ForceOwnership would
+	// silently seize it.
+	dashboardConfigMapSuffix = "-dashboard"
+)
+
+// The three third-party kinds every ManagedApp's observability artifacts
+// compose. GroupVersionKind values rather than imported types, for the same
+// reason paymentstack_objects.go's cnpgClusterGVK/redpandaTopicGVK are: bosun
+// takes no Go dependency on prometheus-operator or the OpenTelemetry Operator
+// (ADR-0022's rule extended to M6).
+var (
+	serviceMonitorGVK = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
+	prometheusRuleGVK = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "PrometheusRule"}
+	otelCollectorGVK  = schema.GroupVersionKind{Group: "opentelemetry.io", Version: "v1beta1", Kind: "OpenTelemetryCollector"}
 )
 
 // selectorLabels returns the labels identifying the objects owned by app. The
@@ -90,8 +122,11 @@ func desiredPort(app *platformv1alpha1.ManagedApp) int32 {
 //     (containerPort, protocol). Bosun claims the entries it names and no
 //     others, so a sidecar injected by a mesh now survives a reconcile, where
 //     setDeploymentSpec truncated the container slice to one element.
-//   - the pod template's labels merge key by key instead of being assigned
-//     wholesale, so labels a third party stamps on the template survive too.
+//   - the pod template's labels and annotations merge key by key instead of
+//     being assigned wholesale, so a label or annotation a third party stamps
+//     on the template survives too. The one annotation bosun itself claims,
+//     otelSidecarInjectAnnotation, is what wires the OpenTelemetryCollector
+//     desiredOTelCollector builds into this pod at admission time.
 //
 // Narrowing the claim is the point of the milestone, not a side effect: bosun
 // asserts what it configures and stops asserting the shape of everything around
@@ -140,6 +175,7 @@ func desiredDeployment(app *platformv1alpha1.ManagedApp) *appsv1ac.DeploymentApp
 				WithMatchLabels(selectorLabels(app))).
 			WithTemplate(corev1ac.PodTemplateSpec().
 				WithLabels(selectorLabels(app)).
+				WithAnnotations(map[string]string{otelSidecarInjectAnnotation: app.Name}).
 				WithSpec(corev1ac.PodSpec().
 					WithContainers(corev1ac.Container().
 						WithName(containerName).
@@ -294,6 +330,320 @@ func ownerReference(app *platformv1alpha1.ManagedApp) *metav1ac.OwnerReferenceAp
 		WithBlockOwnerDeletion(true)
 }
 
+// dashboardConfigMapName is the dashboard ConfigMap's own name — see
+// dashboardConfigMapSuffix for why it is not app.Name.
+func dashboardConfigMapName(app *platformv1alpha1.ManagedApp) string {
+	return app.Name + dashboardConfigMapSuffix
+}
+
+// dashboardUID derives the Grafana dashboard uid for app.
+//
+// "<namespace>-<name>" does not work: a ManagedApp name is a DNS-1123
+// *subdomain* (containerName's comment above explains why) and may legally
+// contain dots, while a Grafana uid excludes "." and is capped at 40
+// characters against a namespace/name pair that may run to 253+253. Hashing
+// buys both: no forbidden characters and a fixed, safely short length. It
+// costs injectivity only in the cryptographically negligible case of a SHA-256
+// collision in the first 24 hex characters, which this package accepts rather
+// than works around.
+func dashboardUID(app *platformv1alpha1.ManagedApp) string {
+	sum := sha256.Sum256([]byte(app.Namespace + "/" + app.Name))
+	return "bosun-" + hex.EncodeToString(sum[:])[:24]
+}
+
+// desiredServiceMonitor builds the prometheus-operator ServiceMonitor that
+// tells Prometheus to scrape this ManagedApp's Service.
+//
+// targetPort, not port: bosun's Service port is deliberately unnamed
+// (desiredService's own comment, ADR-0013), so a ServiceMonitor naming a port
+// would never match it. targetPort matches by container port number instead,
+// which the Service always carries regardless of a name.
+func desiredServiceMonitor(app *platformv1alpha1.ManagedApp) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": serviceMonitorGVK.GroupVersion().String(),
+		"kind":       serviceMonitorGVK.Kind,
+		"metadata": map[string]any{
+			"name":            app.Name,
+			"namespace":       app.Namespace,
+			"labels":          stackChildLabelsMap(app.Name),
+			"ownerReferences": []any{ownerReferenceMap("ManagedApp", app.Name, app.UID)},
+		},
+		"spec": map[string]any{
+			"selector": map[string]any{
+				"matchLabels": stackChildLabelsMap(app.Name),
+			},
+			"endpoints": []any{
+				map[string]any{
+					// int64, not int: unstructured content is JSON-shaped, and any
+					// other integer width panics runtime.DeepCopyJSON.
+					"targetPort": int64(desiredPort(app)),
+					"path":       "/metrics",
+					"interval":   "30s",
+				},
+			},
+		},
+	}}
+}
+
+// upSeriesQuery is the PromQL selector every SLO alert and every dashboard
+// panel in this milestone is built from: whether Prometheus considers this
+// ManagedApp's target up.
+//
+// unverified: the (namespace, service) label pair on the generated `up`
+// series depends on prometheus-operator's endpoints-role relabeling of the
+// ServiceMonitor above, which nothing in this milestone runs a real
+// Prometheus to execute and confirm.
+func upSeriesQuery(app *platformv1alpha1.ManagedApp) string {
+	return fmt.Sprintf(`up{namespace=%q, service=%q}`, app.Namespace, app.Name)
+}
+
+// desiredPrometheusRule builds the two multi-window burn-rate alerts against a
+// 99.5% availability objective (error budget 0.005), the Google SRE workbook's
+// standard shape: a fast, short-window pair for a burn severe enough to page,
+// and a slow, long-window pair for a burn that only needs a ticket. Two
+// windows per alert rather than one is what tells a real incident (both
+// windows agree) from a brief blip the long window would otherwise still be
+// dragging an alert through.
+func desiredPrometheusRule(app *platformv1alpha1.ManagedApp) *unstructured.Unstructured {
+	series := upSeriesQuery(app)
+	runbookURL := "https://github.com/dz3ka/bosun/blob/main/README.md#slo-burn-rate-alerts"
+
+	fastBurnExpr := fmt.Sprintf(
+		"(1 - avg_over_time(%s[1h])) > (14.4*0.005) and (1 - avg_over_time(%s[5m])) > (14.4*0.005)",
+		series, series)
+	slowBurnExpr := fmt.Sprintf(
+		"(1 - avg_over_time(%s[1d])) > (3*0.005) and (1 - avg_over_time(%s[2h])) > (3*0.005)",
+		series, series)
+
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": prometheusRuleGVK.GroupVersion().String(),
+		"kind":       prometheusRuleGVK.Kind,
+		"metadata": map[string]any{
+			"name":            app.Name,
+			"namespace":       app.Namespace,
+			"labels":          stackChildLabelsMap(app.Name),
+			"ownerReferences": []any{ownerReferenceMap("ManagedApp", app.Name, app.UID)},
+		},
+		"spec": map[string]any{
+			"groups": []any{
+				map[string]any{
+					"name": fmt.Sprintf("bosun-managedapp-%s-slo", app.Name),
+					"rules": []any{
+						map[string]any{
+							"alert": "BosunManagedAppErrorBudgetFastBurn",
+							"expr":  fastBurnExpr,
+							"for":   "2m",
+							"labels": map[string]any{
+								"severity":                     "page",
+								"app.kubernetes.io/name":       app.Name,
+								"app.kubernetes.io/managed-by": managedByLabelValue,
+							},
+							"annotations": map[string]any{
+								"summary":     fmt.Sprintf("%s/%s is burning its error budget fast", app.Namespace, app.Name),
+								"description": fmt.Sprintf("%s/%s: over 14.4x the 99.5%% error budget burn rate on both the 1h and 5m windows.", app.Namespace, app.Name),
+								"runbook_url": runbookURL,
+							},
+						},
+						map[string]any{
+							"alert": "BosunManagedAppErrorBudgetSlowBurn",
+							"expr":  slowBurnExpr,
+							"for":   "15m",
+							"labels": map[string]any{
+								"severity":                     "ticket",
+								"app.kubernetes.io/name":       app.Name,
+								"app.kubernetes.io/managed-by": managedByLabelValue,
+							},
+							"annotations": map[string]any{
+								"summary":     fmt.Sprintf("%s/%s is burning its error budget slowly", app.Namespace, app.Name),
+								"description": fmt.Sprintf("%s/%s: over 3x the 99.5%% error budget burn rate on both the 1d and 2h windows.", app.Namespace, app.Name),
+								"runbook_url": runbookURL,
+							},
+						},
+					},
+				},
+			},
+		},
+	}}
+}
+
+// desiredOTelCollector builds the sidecar-mode OpenTelemetryCollector this
+// ManagedApp's pod is injected with via otelSidecarInjectAnnotation.
+//
+// Both OTLP receivers bind localhost, not 0.0.0.0: the app and the collector
+// share a network namespace once injected, so localhost is reachable from the
+// app container, and binding it means nothing outside the pod may send.
+//
+// The exporter is "debug" at "basic" verbosity — counts only, never
+// "detailed", which prints payload bodies and would leak PII into the
+// collector's own logs — so every signal has somewhere to go without bosun
+// standing up or configuring a real backend in this milestone.
+//
+// processors is deliberately absent entirely. The batch processor was
+// explicitly deferred; do not add it here without reopening that decision.
+func desiredOTelCollector(app *platformv1alpha1.ManagedApp) *unstructured.Unstructured {
+	pipeline := map[string]any{
+		"receivers": []any{"otlp"},
+		"exporters": []any{"debug"},
+	}
+
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": otelCollectorGVK.GroupVersion().String(),
+		"kind":       otelCollectorGVK.Kind,
+		"metadata": map[string]any{
+			"name":            app.Name,
+			"namespace":       app.Namespace,
+			"labels":          stackChildLabelsMap(app.Name),
+			"ownerReferences": []any{ownerReferenceMap("ManagedApp", app.Name, app.UID)},
+		},
+		"spec": map[string]any{
+			"mode": "sidecar",
+			"config": map[string]any{
+				"receivers": map[string]any{
+					"otlp": map[string]any{
+						"protocols": map[string]any{
+							"grpc": map[string]any{"endpoint": "localhost:4317"},
+							"http": map[string]any{"endpoint": "localhost:4318"},
+						},
+					},
+				},
+				"exporters": map[string]any{
+					"debug": map[string]any{"verbosity": "basic"},
+				},
+				"service": map[string]any{
+					"pipelines": map[string]any{
+						"traces":  pipeline,
+						"metrics": pipeline,
+						"logs":    pipeline,
+					},
+				},
+			},
+		},
+	}}
+}
+
+//go:embed dashboards/managedapp.json
+var managedAppDashboardJSON []byte
+
+// renderDashboard patches the embedded Grafana dashboard's four per-app
+// values — title, uid, and the two hidden template variables $namespace and
+// $app every panel's PromQL expression references — and returns the result as
+// the JSON text stored in the dashboard ConfigMap.
+//
+// The round trip goes through encoding/json's generic map rather than a
+// struct mirroring Grafana's dashboard schema: that schema is large,
+// third-party and not bosun's to own, and a struct would have to track every
+// panel the embedded file gains.
+//
+// The two template variables are looked up by their name field, so the order
+// they appear in templating.list does not matter and a variable the code
+// expects but cannot find is an error rather than a silently unpatched
+// placeholder.
+//
+// What makes the interpolation injection-proof is the values, not the paths
+// they are written to: Grafana substitutes a constant variable's value
+// textually into every panel query referencing it at render time, so landing
+// in templating.list is no containment at all. app.Name and app.Namespace are
+// DNS-1123 names the API server has already validated — lowercase
+// alphanumerics, '-', and '.' in the name — so neither can carry the '"', '{'
+// or ',' a foreign PromQL label matcher would need. Interpolating a value
+// without that guarantee here, an annotation's or a label's, would need
+// quoting of its own.
+func renderDashboard(app *platformv1alpha1.ManagedApp) (string, error) {
+	var dashboard map[string]any
+	if err := json.Unmarshal(managedAppDashboardJSON, &dashboard); err != nil {
+		return "", fmt.Errorf("unmarshal the embedded dashboard template: %w", err)
+	}
+
+	dashboard["title"] = fmt.Sprintf("ManagedApp: %s/%s", app.Namespace, app.Name)
+	dashboard["uid"] = dashboardUID(app)
+
+	templating, ok := dashboard["templating"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("embedded dashboard template has no templating object")
+	}
+	list, ok := templating["list"].([]any)
+	if !ok {
+		return "", fmt.Errorf("embedded dashboard template's templating.list is a %T, want an array", templating["list"])
+	}
+	variables := make(map[string]map[string]any, len(list))
+	for i, entry := range list {
+		variable, ok := entry.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("embedded dashboard template's templating.list[%d] is a %T, want an object", i, entry)
+		}
+		name, ok := variable["name"].(string)
+		if !ok {
+			return "", fmt.Errorf("embedded dashboard template's templating.list[%d] has a %T name, want a string", i, variable["name"])
+		}
+		variables[name] = variable
+	}
+
+	// Patched by name rather than by templating.list position: the two
+	// variables carry interchangeable-looking strings, so transposing the
+	// entries in the embedded file would resolve $namespace to the app name
+	// and $app to the namespace in every panel query — a dashboard that still
+	// renders and still parses while matching nothing.
+	for _, patch := range []struct{ name, value string }{
+		{"namespace", app.Namespace},
+		{"app", app.Name},
+	} {
+		variable, ok := variables[patch.name]
+		if !ok {
+			return "", fmt.Errorf("embedded dashboard template's templating.list has no variable named %q", patch.name)
+		}
+		if err := setTemplateVariableValue(variable, patch.value); err != nil {
+			return "", fmt.Errorf("patch the $%s template variable: %w", patch.name, err)
+		}
+	}
+
+	raw, err := json.Marshal(dashboard)
+	if err != nil {
+		return "", fmt.Errorf("marshal the rendered dashboard: %w", err)
+	}
+
+	return string(raw), nil
+}
+
+// setTemplateVariableValue patches one entry of templating.list in place,
+// setting both the constant variable's query and its current value/text so
+// Grafana renders the variable as already resolved rather than prompting.
+func setTemplateVariableValue(variable map[string]any, value string) error {
+	variable["query"] = value
+
+	current, ok := variable["current"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("template variable has no current object")
+	}
+	current["value"] = value
+	current["text"] = value
+
+	return nil
+}
+
+// desiredDashboardConfigMap builds the server-side apply request for the
+// dashboard ConfigMap, on the typed apply-configuration path (ADR-0013) like
+// desiredService — unlike the three third-party kinds above, a ConfigMap is a
+// type this package already compiles against.
+//
+// Labels are selectorLabels plus grafana_dashboard: "1", the Grafana sidecar
+// convention that tells a dashboard-loading sidecar to pick this ConfigMap up;
+// stackChildLabelsMap is not used here because this builder stays on the typed
+// path, which takes map[string]string labels directly.
+func desiredDashboardConfigMap(app *platformv1alpha1.ManagedApp) (*corev1ac.ConfigMapApplyConfiguration, error) {
+	rendered, err := renderDashboard(app)
+	if err != nil {
+		return nil, fmt.Errorf("render the dashboard for %s/%s: %w", app.Namespace, app.Name, err)
+	}
+
+	labels := selectorLabels(app)
+	labels["grafana_dashboard"] = "1"
+
+	return corev1ac.ConfigMap(dashboardConfigMapName(app), app.Namespace).
+		WithLabels(labels).
+		WithOwnerReferences(ownerReference(app)).
+		WithData(map[string]string{app.Name + ".json": rendered}), nil
+}
+
 // deploymentFromApplyResult converts the apply configuration the API server
 // filled in on the way back — typedClient.Apply unmarshals the whole response
 // object, status and all, into the configuration it was handed — into the typed
@@ -369,7 +719,13 @@ func deriveConditions(
 	if ensureErr != nil {
 		// Not progressing either: nothing is converging, because the write that
 		// would start the convergence is what failed.
-		message := fmt.Sprintf("failed to ensure the Deployment and Service: %v", ensureErr)
+		// Deliberately not a list of kinds. ensureOwnedObjects converges six
+		// objects, any of which can be the one that failed, and the wrapped error
+		// this message interpolates already names it — so enumerating them here
+		// would be a second, unmaintained copy of that list that goes stale the
+		// next time the owned set changes. Phrased like the other two controllers'
+		// ("failed to ensure the stack's children").
+		message := fmt.Sprintf("failed to ensure the app's owned objects: %v", ensureErr)
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, reasonReconcileFailed, message
 		progressing.Status, progressing.Reason, progressing.Message = metav1.ConditionFalse, reasonReconcileFailed, message
 		return []metav1.Condition{ready, progressing}

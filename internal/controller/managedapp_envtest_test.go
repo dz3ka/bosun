@@ -18,6 +18,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -65,6 +67,22 @@ const (
 	conditionReasonAvailable       = "Available"
 )
 
+// ownedObjectCount is how many objects one converged ManagedApp owns: the
+// Deployment and the Service that run it, plus the ServiceMonitor,
+// PrometheusRule, dashboard ConfigMap and OpenTelemetryCollector that observe
+// it. It is the designed number of applies per pass and of Deleted events on
+// the tearing-down one — two claims that must move together, which is why they
+// read one constant rather than two literals.
+//
+// Created events are *not* one per owned object; narratedCreateCount is.
+const ownedObjectCount = 6
+
+// narratedCreateCount is how many owned objects announce their own creation: the
+// two the controller Owns(), whose pre-read rides an informer that already exists.
+// The other four are applied unannounced — see applyUnstructured. Deletes still
+// number ownedObjectCount, because a DELETE needs no pre-read.
+const narratedCreateCount = 2
+
 // managedAppFinalizer is restated for the same reason as the event reasons: what
 // the API server stores on the CR is a string, and it is the string — not the
 // controller's unexported constant — that decides whether a delete waits. A test
@@ -97,6 +115,12 @@ const (
 // are trading writes, so a controller that logs it forever is a controller
 // writing forever.
 const logOwnedObjectConverged = "Owned object converged"
+
+// The log line that says an owned object was skipped because its CRD is not
+// installed. It is the whole of what a tolerated missing CRD leaves behind — no
+// event, no condition, no object — so it is also the only way an operator finds
+// out that nothing is scraping the app they just deployed.
+const logOwnedObjectSkipped = "Owned object skipped: its CRD is not installed on this cluster"
 
 // pollInterval/pollTimeout bound the one test that waits on a running manager.
 // Everything else is synchronous by construction.
@@ -436,6 +460,39 @@ func recordedReasons(t *testing.T, recorder *record.FakeRecorder) []string {
 			reasons = append(reasons, fields[0]+" "+fields[1])
 		default:
 			return reasons
+		}
+	}
+}
+
+// recordedCreatedKinds drains the fake recorder and returns the kind named by
+// each Created event, dropping every other event.
+//
+// The kind is precisely what recordedReasons throws away, and here it is the
+// assertion: only two of the six owned objects announce their creation, so a
+// count alone would also pass for a reconciler that announced the ServiceMonitor
+// and stayed silent about the Service. The controller writes the message as
+// "Created <kind> <name>", which the recorder flattens onto the end of its own
+// "<type> <reason> " prefix — hence the fourth field.
+func recordedCreatedKinds(t *testing.T, recorder *record.FakeRecorder) []string {
+	t.Helper()
+
+	var kinds []string
+	for {
+		select {
+		case raw := <-recorder.Events:
+			fields := strings.Fields(raw)
+			if len(fields) < 2 {
+				t.Fatalf("malformed recorded event %q, want \"<type> <reason> <message>\"", raw)
+			}
+			if fields[0] != corev1.EventTypeNormal || fields[1] != eventReasonCreated {
+				continue
+			}
+			if len(fields) < 4 {
+				t.Fatalf("malformed Created event %q, want \"<type> Created Created <kind> <name>\"", raw)
+			}
+			kinds = append(kinds, fields[3])
+		default:
+			return kinds
 		}
 	}
 }
@@ -842,17 +899,331 @@ func TestReconcileCreatesTheOwnedDeploymentAndService(t *testing.T) {
 		assertControllerOwnedBy(t, getService(ctx, t, namespace, app.Name).OwnerReferences, app)
 	})
 
-	t.Run("each creation is announced once", func(t *testing.T) {
-		reasons := recordedReasons(t, recorder)
+	// Only the watched objects, and each of them exactly once. The other four are
+	// applied without a pre-read, so the reconciler has no "was it there before?"
+	// to announce a creation from — see applyUnstructured, and
+	// TestReconcileDoesNotPreReadUnwatchedObjects for why it must stay that way.
+	t.Run("the two watched objects announce their creation, once each", func(t *testing.T) {
+		created := recordedCreatedKinds(t, recorder)
+		slices.Sort(created)
 
-		var created int
-		for _, reason := range reasons {
-			if reason == corev1.EventTypeNormal+" "+eventReasonCreated {
-				created++
-			}
+		want := []string{"Deployment", "Service"}
+		if len(created) != narratedCreateCount || !slices.Equal(created, want) {
+			t.Errorf("Created events = %v, want %v (%d, one per object the controller Owns())",
+				created, want, narratedCreateCount)
 		}
-		if created != 2 {
-			t.Errorf("Created events = %d, want 2 (Deployment and Service); got %v", created, reasons)
+	})
+}
+
+// getConfigMap is the dashboard ConfigMap's counterpart to getDeployment and
+// getService. It takes the object's own name rather than the app's, because the
+// dashboard is the one owned object that does not reuse it.
+func getConfigMap(ctx context.Context, t *testing.T, namespace, name string) *corev1.ConfigMap {
+	t.Helper()
+
+	var cm corev1.ConfigMap
+	if err := envtestClient(t).Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &cm); err != nil {
+		t.Fatalf("get ConfigMap %s/%s: %v", namespace, name, err)
+	}
+	return &cm
+}
+
+// expandGolden fills in the two values a golden document below cannot spell out:
+// the namespace, which is generated fresh for every test so that none depends on
+// another's cleanup, and the ManagedApp's UID, which the API server assigns.
+//
+// Everything else in those documents is a literal on purpose. The app's name is
+// fixed by the test rather than generated for the same reason the event reasons
+// at the top of this file are restated: a golden that interpolated it would stop
+// failing on a builder that put the wrong name somewhere.
+func expandGolden(document, namespace string, uid types.UID) string {
+	return strings.NewReplacer("<namespace>", namespace, "<uid>", string(uid)).Replace(document)
+}
+
+// checkStoredDocument compares an object *as the API server stored it* against
+// want, as two whole documents.
+//
+// Whole is the entire point, and it is a different claim from the one
+// checkAppliedFields makes in managedapp_objects_test.go. That one pins the
+// request body; this one pins what survived the schema. A CustomResourceDefinition
+// *prunes* every field its schema does not define — silently, with no error and
+// no warning — so a field bosun sends under a name the upstream schema never had
+// is simply not there afterwards, and a request-body test cannot see it: the
+// request really did carry the field. Only a full document read back from a real
+// API server fails on an absent one.
+//
+// The five metadata keys dropped below are the ones no test can predict, and
+// none of them is part of any claim made here: uid, resourceVersion, generation
+// and creationTimestamp are the API server's bookkeeping, and managedFields has
+// its own dedicated assertions elsewhere in this file. metadata.name,
+// metadata.namespace, the labels and the owner references all stay in.
+//
+// Both sides go through JSON so the comparison is between decoded documents
+// rather than Go types: unstructured content holds int64 where a decoded golden
+// holds float64, and key order and whitespace are not part of the claim.
+func checkStoredDocument(t *testing.T, stored *unstructured.Unstructured, want string) {
+	t.Helper()
+
+	pruned := stored.DeepCopy()
+	if metadata, ok := pruned.Object["metadata"].(map[string]any); ok {
+		for _, key := range []string{"uid", "resourceVersion", "generation", "creationTimestamp", "managedFields"} {
+			delete(metadata, key)
+		}
+	}
+
+	got, err := json.Marshal(pruned.Object)
+	if err != nil {
+		t.Fatalf("marshalling the stored %s failed: %v", stored.GetKind(), err)
+	}
+
+	var gotDocument, wantDocument any
+	if err := json.Unmarshal(got, &gotDocument); err != nil {
+		t.Fatalf("re-decoding the stored %s failed: %v", stored.GetKind(), err)
+	}
+	if err := json.Unmarshal([]byte(want), &wantDocument); err != nil {
+		t.Fatalf("decoding the want document failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(gotDocument, wantDocument) {
+		t.Errorf("stored %s =\n%s\nwant\n%s", stored.GetKind(), got, want)
+	}
+}
+
+// The four objects that observe a ManagedApp, as the API server holds them after
+// one reconcile.
+//
+// Three of the four are third-party kinds bosun writes without a Go type
+// (ADR-0022), which is what makes the read-back the assertion rather than a
+// convenience: nothing in this module type-checks those documents, so a
+// misspelled field is caught by the pinned schema pruning it and by nothing else.
+// See checkStoredDocument for why the check has to be whole-document.
+//
+// The port is 9090 rather than the CRD's default, so a builder that published the
+// default instead of the app's own port cannot pass by coincidence.
+func TestReconcileCreatesTheFourObservabilityObjects(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "golden", platformv1alpha1.ManagedAppSpec{
+		Image: "nginx:1.27",
+		Port:  int32Ptr(9090),
+	})
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// targetPort, not port: bosun's Service port is deliberately unnamed
+	// (desiredService, ADR-0013), so a ServiceMonitor naming a port would match
+	// nothing. It is stored as a number, which is what the schema's
+	// x-kubernetes-int-or-string accepts for a container port number — and what an
+	// int32 written into the unstructured content would have panicked on before it
+	// ever reached here (ADR-0022).
+	t.Run("the ServiceMonitor scrapes the Service by target port", func(t *testing.T) {
+		checkStoredDocument(t, getThirdPartyObject(ctx, t, c, serviceMonitorGVK, namespace, app.Name),
+			expandGolden(`{
+				"apiVersion": "monitoring.coreos.com/v1",
+				"kind": "ServiceMonitor",
+				"metadata": {
+					"name": "golden",
+					"namespace": "<namespace>",
+					"labels": {
+						"app.kubernetes.io/name": "golden",
+						"app.kubernetes.io/managed-by": "bosun"
+					},
+					"ownerReferences": [{
+						"apiVersion": "platform.bosun.dev/v1alpha1",
+						"kind": "ManagedApp",
+						"name": "golden",
+						"uid": "<uid>",
+						"controller": true,
+						"blockOwnerDeletion": true
+					}]
+				},
+				"spec": {
+					"selector": {
+						"matchLabels": {
+							"app.kubernetes.io/name": "golden",
+							"app.kubernetes.io/managed-by": "bosun"
+						}
+					},
+					"endpoints": [{
+						"targetPort": 9090,
+						"path": "/metrics",
+						"interval": "30s"
+					}]
+				}
+			}`, namespace, app.UID))
+	})
+
+	// The alert expressions are pinned here for the same reason
+	// TestDesiredPrometheusRuleAlertsAreVerbatim pins them against the builder:
+	// they encode the milestone's numeric SLO decision, and a paraphrase that reads
+	// the same to a human changes what Prometheus evaluates. What this adds is the
+	// half that test structurally cannot reach — that the pinned schema stores them
+	// rather than pruning them.
+	t.Run("the PrometheusRule carries both burn-rate alerts verbatim", func(t *testing.T) {
+		checkStoredDocument(t, getThirdPartyObject(ctx, t, c, prometheusRuleGVK, namespace, app.Name),
+			expandGolden(`{
+				"apiVersion": "monitoring.coreos.com/v1",
+				"kind": "PrometheusRule",
+				"metadata": {
+					"name": "golden",
+					"namespace": "<namespace>",
+					"labels": {
+						"app.kubernetes.io/name": "golden",
+						"app.kubernetes.io/managed-by": "bosun"
+					},
+					"ownerReferences": [{
+						"apiVersion": "platform.bosun.dev/v1alpha1",
+						"kind": "ManagedApp",
+						"name": "golden",
+						"uid": "<uid>",
+						"controller": true,
+						"blockOwnerDeletion": true
+					}]
+				},
+				"spec": {
+					"groups": [{
+						"name": "bosun-managedapp-golden-slo",
+						"rules": [
+							{
+								"alert": "BosunManagedAppErrorBudgetFastBurn",
+								"expr": "(1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[1h])) > (14.4*0.005) and (1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[5m])) > (14.4*0.005)",
+								"for": "2m",
+								"labels": {
+									"severity": "page",
+									"app.kubernetes.io/name": "golden",
+									"app.kubernetes.io/managed-by": "bosun"
+								},
+								"annotations": {
+									"summary": "<namespace>/golden is burning its error budget fast",
+									"description": "<namespace>/golden: over 14.4x the 99.5% error budget burn rate on both the 1h and 5m windows.",
+									"runbook_url": "https://github.com/dz3ka/bosun/blob/main/README.md#slo-burn-rate-alerts"
+								}
+							},
+							{
+								"alert": "BosunManagedAppErrorBudgetSlowBurn",
+								"expr": "(1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[1d])) > (3*0.005) and (1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[2h])) > (3*0.005)",
+								"for": "15m",
+								"labels": {
+									"severity": "ticket",
+									"app.kubernetes.io/name": "golden",
+									"app.kubernetes.io/managed-by": "bosun"
+								},
+								"annotations": {
+									"summary": "<namespace>/golden is burning its error budget slowly",
+									"description": "<namespace>/golden: over 3x the 99.5% error budget burn rate on both the 1d and 2h windows.",
+									"runbook_url": "https://github.com/dz3ka/bosun/blob/main/README.md#slo-burn-rate-alerts"
+								}
+							}
+						]
+					}]
+				}
+			}`, namespace, app.UID))
+	})
+
+	// Four spec fields in this document are not bosun's: configVersions,
+	// ipFamilyPolicy, managementState and replicas are the CRD's own defaults,
+	// which appear because this is the stored object rather than the request.
+	// They are pinned rather than stripped deliberately — a re-pinned schema that
+	// starts or stops defaulting one of them changes what would run in the
+	// cluster, and this is the only test in the repo that would say so.
+	//
+	// processors stays absent: the batch processor was explicitly deferred, and a
+	// whole-document check is what catches its return.
+	t.Run("the OpenTelemetryCollector is a sidecar exporting to debug", func(t *testing.T) {
+		checkStoredDocument(t, getThirdPartyObject(ctx, t, c, otelCollectorGVK, namespace, app.Name),
+			expandGolden(`{
+				"apiVersion": "opentelemetry.io/v1beta1",
+				"kind": "OpenTelemetryCollector",
+				"metadata": {
+					"name": "golden",
+					"namespace": "<namespace>",
+					"labels": {
+						"app.kubernetes.io/name": "golden",
+						"app.kubernetes.io/managed-by": "bosun"
+					},
+					"ownerReferences": [{
+						"apiVersion": "platform.bosun.dev/v1alpha1",
+						"kind": "ManagedApp",
+						"name": "golden",
+						"uid": "<uid>",
+						"controller": true,
+						"blockOwnerDeletion": true
+					}]
+				},
+				"spec": {
+					"mode": "sidecar",
+					"configVersions": 3,
+					"ipFamilyPolicy": "SingleStack",
+					"managementState": "managed",
+					"replicas": 1,
+					"config": {
+						"receivers": {
+							"otlp": {
+								"protocols": {
+									"grpc": {"endpoint": "localhost:4317"},
+									"http": {"endpoint": "localhost:4318"}
+								}
+							}
+						},
+						"exporters": {
+							"debug": {"verbosity": "basic"}
+						},
+						"service": {
+							"pipelines": {
+								"traces":  {"receivers": ["otlp"], "exporters": ["debug"]},
+								"metrics": {"receivers": ["otlp"], "exporters": ["debug"]},
+								"logs":    {"receivers": ["otlp"], "exporters": ["debug"]}
+							}
+						}
+					}
+				}
+			}`, namespace, app.UID))
+	})
+
+	// The dashboard is the one owned object without a golden document: its single
+	// data key holds a rendered Grafana dashboard, thousands of characters of a
+	// third-party schema this repo does not own and does not validate, so pinning
+	// it whole would pin the vendor's file rather than bosun's claim. What is
+	// asserted here is everything bosun does decide — the name, the labels a
+	// Grafana sidecar selects on, the key, and that the payload is a dashboard
+	// naming this app.
+	t.Run("the dashboard ConfigMap is labelled for the Grafana sidecar", func(t *testing.T) {
+		cm := getConfigMap(ctx, t, namespace, app.Name+"-dashboard")
+
+		assertControllerOwnedBy(t, cm.OwnerReferences, app)
+		wantLabels := wantSelectorLabels(app.Name)
+		// The convention that makes a dashboard-loading sidecar pick this ConfigMap
+		// up at all. Without it the dashboard is stored and never rendered.
+		wantLabels["grafana_dashboard"] = "1"
+		assertLabels(t, cm.Labels, wantLabels, "dashboard ConfigMap labels")
+
+		if len(cm.Data) != 1 {
+			t.Fatalf("dashboard ConfigMap data keys = %v, want exactly one", slices.Sorted(maps.Keys(cm.Data)))
+		}
+		rendered, ok := cm.Data[app.Name+".json"]
+		if !ok {
+			t.Fatalf("dashboard ConfigMap has no %q key; got %v", app.Name+".json", slices.Sorted(maps.Keys(cm.Data)))
+		}
+
+		var dashboard map[string]any
+		if err := json.Unmarshal([]byte(rendered), &dashboard); err != nil {
+			t.Fatalf("the stored dashboard is not valid JSON (%v): %s", err, rendered)
+		}
+		if got, want := dashboard["title"], "ManagedApp: "+namespace+"/"+app.Name; got != want {
+			t.Errorf("dashboard title = %v, want %q", got, want)
+		}
+		// The uid is a hash of namespace and name (dashboardUID), so the value is
+		// not a literal a test may restate — its derivation is pinned by
+		// TestDashboardUID. What matters here is that a uid reached the cluster:
+		// Grafana keys a dashboard by it, so an empty one collides with every other
+		// dashboard that also has none.
+		if uid, _ := dashboard["uid"].(string); !strings.HasPrefix(uid, "bosun-") {
+			t.Errorf("dashboard uid = %v, want one derived by dashboardUID", dashboard["uid"])
 		}
 	})
 }
@@ -899,8 +1270,9 @@ func TestReconcileIsIdempotent(t *testing.T) {
 	if err := reconcileOnce(firstCtx, t, reconciler, namespace, app.Name); err != nil {
 		t.Fatalf("first Reconcile: %v", err)
 	}
-	if counts.applies != 2 {
-		t.Fatalf("applies on the first Reconcile = %d, want 2 (Deployment and Service)", counts.applies)
+	if counts.applies != ownedObjectCount {
+		t.Fatalf("applies on the first Reconcile = %d, want %d (one per owned object)",
+			counts.applies, ownedObjectCount)
 	}
 	if counts.mutations != 2 {
 		t.Fatalf("mutations on the first Reconcile = %d, want 2 (the finalizer add and the status update)", counts.mutations)
@@ -921,8 +1293,9 @@ func TestReconcileIsIdempotent(t *testing.T) {
 		t.Fatalf("second Reconcile: %v", err)
 	}
 
-	if counts.applies != 2 {
-		t.Errorf("applies on an unchanged Reconcile = %d, want 2 (both owned objects, unconditionally)", counts.applies)
+	if counts.applies != ownedObjectCount {
+		t.Errorf("applies on an unchanged Reconcile = %d, want %d (every owned object, unconditionally)",
+			counts.applies, ownedObjectCount)
 	}
 	if counts.mutations != 0 {
 		t.Errorf("Create/Update/Patch/status writes on an unchanged Reconcile = %d, want 0 "+
@@ -958,6 +1331,179 @@ func TestReconcileIsIdempotent(t *testing.T) {
 	}
 }
 
+// The idempotence claim above, carried to the four objects it deliberately says
+// nothing about. It is a separate test rather than four more assertions there
+// because it fails for a defect of its own, which no counter can see: the write
+// count on a churning pass is exactly the designed one, and the log line and the
+// events are the two watched objects' — the four observability applies are silent
+// by design (applyUnstructured), so a reconciler rewriting all four on every pass
+// looks, from every other observable in this suite, perfectly converged.
+//
+// A moved resourceVersion is what does see it, and the failure it guards is
+// specific to how these four are written. Three go out as unstructured content
+// (ADR-0022), where a value spelled with the wrong JSON type — an int32 where the
+// schema wants an integer, a duration the API server normalises — round-trips as
+// a *different* value than the one sent, so every apply writes, and every write
+// wakes a watch that reconciles again. Nothing in this module type-checks those
+// documents; the compiler cannot see it and neither can the request-body tests.
+//
+// The fourth, the dashboard ConfigMap, carries a rendered JSON document in a data
+// key. Rendering it non-deterministically — a map iterated in Go's randomised
+// order and marshalled key by key, say — churns it on every single pass, and this
+// is the only test in the repo that would notice.
+//
+// The creating pass is the control for all of it: an object whose resourceVersion
+// this test never read cannot have been proven not to move.
+func TestReconcileDoesNotChurnTheObservabilityObjects(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, counts := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{
+		Image: "nginx:1.27",
+		Port:  int32Ptr(9090),
+	})
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	// Read after the creating pass, so a version that is empty here is a missing
+	// object rather than a converged one — which the getters already fail on.
+	observability := []struct {
+		kind string
+		read func() string
+	}{
+		{serviceMonitorGVK.Kind, func() string {
+			return getThirdPartyObject(ctx, t, c, serviceMonitorGVK, namespace, app.Name).GetResourceVersion()
+		}},
+		{prometheusRuleGVK.Kind, func() string {
+			return getThirdPartyObject(ctx, t, c, prometheusRuleGVK, namespace, app.Name).GetResourceVersion()
+		}},
+		{otelCollectorGVK.Kind, func() string {
+			return getThirdPartyObject(ctx, t, c, otelCollectorGVK, namespace, app.Name).GetResourceVersion()
+		}},
+		{"ConfigMap", func() string {
+			return getConfigMap(ctx, t, namespace, app.Name+"-dashboard").ResourceVersion
+		}},
+	}
+
+	before := make([]string, len(observability))
+	for i, owned := range observability {
+		before[i] = owned.read()
+	}
+	*counts = writeCounts{}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+
+	// Restated here rather than left to TestReconcileIsIdempotent: the versions
+	// below only mean "the API server resolved the apply to a no-op" if the applies
+	// were issued at all, and a reconciler that stopped writing these four would
+	// otherwise pass this test cleanly.
+	if counts.applies != ownedObjectCount {
+		t.Fatalf("applies on the second Reconcile = %d, want %d (every owned object, unconditionally): "+
+			"the unchanged resourceVersions below prove nothing about an apply that never went out",
+			counts.applies, ownedObjectCount)
+	}
+
+	for i, owned := range observability {
+		if got := owned.read(); got != before[i] {
+			t.Errorf("%s resourceVersion = %q, want %q (a converged apply is a server-side no-op; "+
+				"a moved version means bosun and the API server disagree about a value bosun sends every pass)",
+				owned.kind, got, before[i])
+		}
+	}
+}
+
+// readRecordingClient records the kind of every object the reconciler reads. It
+// changes no behaviour: this is the one property of a reconcile that neither the
+// write counters nor the API server can show, because a read leaves no trace
+// anywhere the test could go and look for it afterwards.
+type readRecordingClient struct {
+	client.Client
+
+	// A pointer for the same reason writeCountingClient's counts is one: the
+	// wrapper is stored by value in the reconciler and passed around by value.
+	kinds *[]string
+}
+
+func (c readRecordingClient) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	switch typed := obj.(type) {
+	case *unstructured.Unstructured:
+		// The only objects that carry their own kind: a typed object is handed to
+		// Get with an empty TypeMeta, the client filling it in from the scheme.
+		*c.kinds = append(*c.kinds, typed.GetKind())
+	default:
+		*c.kinds = append(*c.kinds, reflect.TypeOf(obj).Elem().Name())
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// A reconcile reads the two owned objects the controller watches, and no other.
+//
+// This is the regression guard for the whole read budget, and nothing else in
+// this suite can be: the tests drive the reconciler with an uncached client, so
+// a pre-read that costs a live API GET in production is invisible here — it
+// succeeds, it is fast, and every other assertion stays green. The cost only
+// becomes a fact about the cluster once something counts the reads.
+//
+// Two costs are being kept out, and they are different costs. A Get of an
+// *unstructured.Unstructured is never served from the manager's cache
+// (CacheOptions{Unstructured: false}), so pre-reading the ServiceMonitor, the
+// PrometheusRule and the OpenTelemetryCollector would be three live GETs on
+// every pass forever. The dashboard ConfigMap is typed, so its Get would be
+// worse: no informer for ConfigMaps exists — nothing Owns() that kind — and the
+// cache would lazily start one, LISTing and WATCHing every ConfigMap in the
+// cluster to answer a question about one.
+//
+// The Deployment and the Service are the control. Their reads are free, because
+// SetupWithManager's Owns() watches already run those informers, and asserting
+// they happen is what proves this test can see a read at all.
+func TestReconcileDoesNotPreReadUnwatchedObjects(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, _, _ := newReconciler(t)
+
+	readKinds := new([]string)
+	reconciler.Client = readRecordingClient{Client: reconciler.Client, kinds: readKinds}
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+
+	// Both passes, because both must stay within the budget: the creating one is
+	// where a "was it already there?" read is most tempting, and the converged one
+	// is the pass that runs for the rest of the app's life.
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+
+	for _, want := range []string{"Deployment", "Service"} {
+		if !slices.Contains(*readKinds, want) {
+			t.Fatalf("reads = %v, want one of a %s: with none, the absences asserted below prove nothing",
+				*readKinds, want)
+		}
+	}
+
+	for _, unwanted := range []string{"ServiceMonitor", "PrometheusRule", "OpenTelemetryCollector", "ConfigMap"} {
+		if slices.Contains(*readKinds, unwanted) {
+			t.Errorf("reads = %v, want no %s: nothing Owns() that kind, so the read is a live API GET "+
+				"(unstructured) or a new cluster-wide informer (typed), on every pass forever",
+				*readKinds, unwanted)
+		}
+	}
+}
+
 // unreadableOwnedObjectCache fails every read of an owned object the way a
 // broken informer does — with a server error rather than a NotFound. It leaves
 // the ManagedApp read alone, because a reconcile that cannot read its own CR
@@ -977,7 +1523,13 @@ func (c unreadableOwnedObjectCache) Get(
 	opts ...client.GetOption,
 ) error {
 	switch obj.(type) {
-	case *appsv1.Deployment, *corev1.Service:
+	// The Deployment and the Service are the two the reconciler actually reads,
+	// and one readable kind would be enough to produce the Created event this
+	// test asserts is absent. The other owned kinds are listed anyway: they are
+	// not read today (see TestReconcileDoesNotPreReadUnwatchedObjects), and a
+	// pre-read reintroduced for one of them must fail this test rather than slip
+	// past an injector that does not cover it.
+	case *appsv1.Deployment, *corev1.Service, *corev1.ConfigMap, *unstructured.Unstructured:
 		// Internal error, deliberately: NotFound is the one error that carries
 		// knowledge ("it is not there"), and this test is about every other one.
 		return apierrors.NewInternalError(fmt.Errorf("read %s from the cache", key))
@@ -1040,9 +1592,9 @@ func TestReconcileStaysSilentWhenTheCacheCannotBeRead(t *testing.T) {
 		t.Errorf("logged %v, want no %q line: there is no before/after pair to compare", *logged, logOwnedObjectConverged)
 	}
 
-	if counts.applies != 2 {
-		t.Errorf("applies = %d, want 2 (Deployment and Service): an unreadable cache costs a log line, not a write",
-			counts.applies)
+	if counts.applies != ownedObjectCount {
+		t.Errorf("applies = %d, want %d (every owned object): an unreadable cache costs a log line, not a write",
+			counts.applies, ownedObjectCount)
 	}
 	getDeployment(ctx, t, namespace, app.Name)
 	getService(ctx, t, namespace, app.Name)
@@ -1729,6 +2281,333 @@ func TestReconcileReportsAServiceNameTheAPIServerRejects(t *testing.T) {
 	}
 }
 
+// rejectingServiceMonitorApply refuses the ServiceMonitor apply the way an
+// admission webhook or a policy engine does — with a Forbidden that comes back
+// identically for as long as the policy stands. Every other write passes
+// straight through, which is what makes the objects applied after it evidence
+// rather than coincidence.
+//
+// Forbidden and deliberately not a NoKindMatchError: an uninstalled CRD is
+// tolerated on purpose (applyUnstructured), so injecting one would test the
+// opposite claim and would pass against a reconciler that swallowed every
+// monitoring failure there is.
+//
+// The kind is read off the apply configuration through a GetKind() *string*,
+// which is what identifies the three unstructured applies: a typed apply
+// configuration carries GetKind() *string instead, so this assertion cannot
+// match the Deployment's or the Service's or the dashboard ConfigMap's.
+//
+// The ServiceMonitor is always refused; the PrometheusRule is opt-in, for the
+// reason rejectingOwnedDelete's rejectService is: one refused apply and two
+// refused applies prove different things. With one, the objects applied after it
+// are evidence the pass carried on; with two, ensureOwnedObjects returns an
+// errors.Join and the message reaching the recorder is the only place a newline
+// can appear.
+type rejectingServiceMonitorApply struct {
+	client.Client
+
+	rejectPrometheusRule bool
+}
+
+func (c rejectingServiceMonitorApply) Apply(
+	ctx context.Context,
+	obj runtime.ApplyConfiguration,
+	opts ...client.ApplyOption,
+) error {
+	if unstructuredAC, ok := obj.(interface{ GetKind() string }); ok {
+		switch unstructuredAC.GetKind() {
+		case serviceMonitorGVK.Kind:
+			return apierrors.NewForbidden(
+				schema.GroupResource{Group: serviceMonitorGVK.Group, Resource: "servicemonitors"},
+				"", fmt.Errorf("denied by policy"))
+		case prometheusRuleGVK.Kind:
+			if c.rejectPrometheusRule {
+				return apierrors.NewForbidden(
+					schema.GroupResource{Group: prometheusRuleGVK.Group, Resource: "prometheusrules"},
+					"", fmt.Errorf("denied by policy"))
+			}
+		}
+	}
+	return c.Client.Apply(ctx, obj, opts...)
+}
+
+// A monitoring object bosun cannot write is a reconcile that failed, and it says
+// so in the two places a user looks: the Ready condition and a Warning event.
+//
+// This is the case the four new applies could most plausibly have got wrong in
+// either direction. Swallowed, and a cluster whose policy blocks ServiceMonitors
+// would report every app as converged while nothing scraped it; returned early,
+// and one rejected object would stop the three after it from ever being written
+// — so the assertions come in both halves, the failure being reported and the
+// rest of the pass completing anyway.
+//
+// The message has to name the ServiceMonitor. deriveConditions deliberately does
+// not enumerate the six owned kinds (its comment says why), so the wrapped error
+// is the only thing that tells an operator reading `kubectl describe` which of
+// the six failed — and with four of them added in one milestone, "failed to
+// ensure the app's owned objects" alone is not an answer.
+//
+// The first assertion is this test's own control: an injector that stopped
+// biting would produce a reconcile with no error at all, and the Fatal there is
+// what stops everything below from passing vacuously.
+func TestReconcileReportsARejectedServiceMonitorApply(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	reconciler.Client = rejectingServiceMonitorApply{Client: reconciler.Client}
+
+	err := reconcileOnce(ctx, t, reconciler, namespace, app.Name)
+	if err == nil {
+		t.Fatal("Reconcile error = nil, want the rejected ServiceMonitor apply surfaced for backoff")
+	}
+	if !strings.Contains(err.Error(), serviceMonitorGVK.Kind) {
+		t.Errorf("Reconcile error = %v, want it to name the %s it could not ensure", err, serviceMonitorGVK.Kind)
+	}
+
+	// The injector really did stop the write, rather than reporting a failure over
+	// an object that reached the cluster anyway.
+	monitor := &unstructured.Unstructured{}
+	monitor.SetGroupVersionKind(serviceMonitorGVK)
+	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, monitor); !apierrors.IsNotFound(err) {
+		t.Errorf("get ServiceMonitor: error = %v, want NotFound (the apply was refused)", err)
+	}
+
+	// The other half of the joined error: the objects after the rejected one were
+	// still written. ensureOwnedObjects joins the four observability applies rather
+	// than returning on the first, precisely so that one rejected kind does not
+	// take the other three down with it — and nothing but the cluster can show it,
+	// since a joined error and an early return look the same from the CR's status.
+	getThirdPartyObject(ctx, t, c, prometheusRuleGVK, namespace, app.Name)
+	getThirdPartyObject(ctx, t, c, otelCollectorGVK, namespace, app.Name)
+	getConfigMap(ctx, t, namespace, app.Name+"-dashboard")
+	getDeployment(ctx, t, namespace, app.Name)
+	getService(ctx, t, namespace, app.Name)
+
+	stored := getApp(ctx, t, namespace, app.Name)
+	ready := meta.FindStatusCondition(stored.Status.Conditions, platformv1alpha1.ConditionReady)
+	if ready == nil {
+		t.Fatalf("no %q condition, want one", platformv1alpha1.ConditionReady)
+	}
+	if ready.Status != metav1.ConditionFalse {
+		t.Errorf("%s status = %q, want %q", platformv1alpha1.ConditionReady, ready.Status, metav1.ConditionFalse)
+	}
+	if ready.Reason != conditionReasonReconcileFailed {
+		t.Errorf("%s reason = %q, want %q", platformv1alpha1.ConditionReady, ready.Reason, conditionReasonReconcileFailed)
+	}
+	if !strings.Contains(ready.Message, serviceMonitorGVK.Kind) {
+		t.Errorf("%s message = %q, want it to name the %s: the condition is where an operator finds out "+
+			"which of the six owned objects failed", platformv1alpha1.ConditionReady, ready.Message, serviceMonitorGVK.Kind)
+	}
+
+	want := corev1.EventTypeWarning + " " + eventReasonReconcileFailed
+	if reasons := recordedReasons(t, recorder); !containsReason(reasons, want) {
+		t.Errorf("recorded events = %v, want one %q", reasons, want)
+	}
+}
+
+// Two refused applies is the converging pass's twin of the two refused deletes
+// below, and the one shape that produces a multi-line error here:
+// ensureOwnedObjects joins its four observability failures, and errors.Join's
+// Error() separates them with a newline. `kubectl describe` renders events in a
+// table, one row per event, so a newline breaks the table apart at exactly the
+// moment an operator is reading it to find out why the app will not converge.
+//
+// The single-kind case above cannot see this: one rejected apply is one error,
+// and its message has no newline in it whichever way the event is written.
+func TestReconcileReportsASingleLineWarningWhenTwoOwnedAppliesAreRejected(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	reconciler.Client = rejectingServiceMonitorApply{Client: reconciler.Client, rejectPrometheusRule: true}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err == nil {
+		t.Fatal("Reconcile error = nil, want both rejected applies surfaced for backoff")
+	}
+
+	// Read raw rather than through recordedReasons, which keeps only the type and
+	// the reason — the message is the whole claim here. Selected out of the pass's
+	// events rather than taken as the first one: the Deployment and the Service are
+	// created successfully in the same pass and announce themselves, so the Warning
+	// is not the only event on the channel.
+	var warning string
+	for {
+		var raw string
+		select {
+		case raw = <-recorder.Events:
+		default:
+			t.Fatal("no Warning recorded, want one naming both rejected applies")
+		}
+		if strings.HasPrefix(raw, corev1.EventTypeWarning+" "+eventReasonReconcileFailed) {
+			warning = raw
+			break
+		}
+	}
+
+	if strings.Contains(warning, "\n") {
+		t.Errorf("recorded event = %q, want no newline: kubectl describe renders events one per row", warning)
+	}
+	if !strings.Contains(warning, serviceMonitorGVK.Kind) || !strings.Contains(warning, prometheusRuleGVK.Kind) {
+		t.Errorf("recorded event = %q, want it to name both the %s and the %s it could not ensure",
+			warning, serviceMonitorGVK.Kind, prometheusRuleGVK.Kind)
+	}
+	if !strings.Contains(warning, "; ") {
+		t.Errorf("recorded event = %q, want the two joined apply failures separated by %q", warning, "; ")
+	}
+}
+
+// unservedObservabilityCRDApply answers every unstructured apply the way a
+// cluster with neither prometheus-operator nor the OpenTelemetry Operator
+// installed does — with the error the RESTMapper raises for a kind no API group
+// serves — and passes every typed apply straight through.
+//
+// Injected rather than achieved by uninstalling a CRD: the three vendored CRDs
+// are installed once for the whole suite (TestMain), and half the tests in this
+// file read the objects they define.
+//
+// The error is a real *meta.NoKindMatchError, constructed rather than imitated.
+// The branch under test is guarded by meta.IsNoMatchError, which type-asserts;
+// an errors.New with the same text reads identically in a failure message and
+// would send the reconcile down the ordinary failure path, proving the opposite
+// of what this test claims.
+//
+// Matching on "carries a GroupVersionKind() method" is matching on "went through
+// applyUnstructured": client.ApplyConfigurationFromUnstructured embeds the
+// *unstructured.Unstructured, while a generated apply configuration exposes only
+// GetKind() *string and GetAPIVersion() *string — which is what stops this from
+// biting the Deployment, the Service and the dashboard ConfigMap, exactly as it
+// stops rejectingServiceMonitorApply above.
+type unservedObservabilityCRDApply struct {
+	client.Client
+}
+
+func (c unservedObservabilityCRDApply) Apply(
+	ctx context.Context,
+	obj runtime.ApplyConfiguration,
+	opts ...client.ApplyOption,
+) error {
+	if unstructuredAC, ok := obj.(interface {
+		GroupVersionKind() schema.GroupVersionKind
+	}); ok {
+		gvk := unstructuredAC.GroupVersionKind()
+		return &meta.NoKindMatchError{GroupKind: gvk.GroupKind(), SearchedVersions: []string{gvk.Version}}
+	}
+	return c.Client.Apply(ctx, obj, opts...)
+}
+
+// A cluster that serves none of the three observability CRDs is a supported
+// cluster, not a broken one: `make dev-install` and hack/preview-e2e.sh install
+// bosun's own three CRDs and nothing else. So the applies that cannot land are
+// tolerated, and the app they observe still goes Ready.
+//
+// tearDown's half of that decision is proven on a live bare cluster by
+// hack/preview-e2e.sh — an intolerant DELETE wedges every ManagedApp in
+// Terminating, which is impossible to miss. The apply half runs on every one of
+// those same bare-cluster passes and is invisible there: it looks exactly like a
+// converged reconcile, which is precisely the reason it needs asserting here.
+//
+// Ready=True is the assertion that carries the decision. A reconcile that
+// returned no error but reported the app degraded would satisfy every other
+// check below while still telling the operator of a deliberately
+// operator-less cluster that their app is broken, for ever, with nothing to fix.
+//
+// The Warning check is the second half of that: the branch logs at Info by
+// design, and a Warning that fires on every pass of a normal cluster is a
+// Warning operators learn to scroll past.
+func TestReconcileToleratesObservabilityCRDsThatAreNotInstalled(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+	reconciler, recorder, _ := newReconciler(t)
+
+	// The three CRD-backed objects, which are exactly the ones the injector
+	// answers with a no-kind match. Their count is also how many skip lines one
+	// pass must log, so the two claims read one slice rather than two literals.
+	unservedKinds := []schema.GroupVersionKind{serviceMonitorGVK, prometheusRuleGVK, otelCollectorGVK}
+
+	app := createApp(ctx, t, namespace, "", platformv1alpha1.ManagedAppSpec{Image: "nginx:1.27"})
+	reconciler.Client = unservedObservabilityCRDApply{Client: reconciler.Client}
+
+	loggedCtx, logged := captureLogs(ctx)
+	if err := reconcileOnce(loggedCtx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile against a cluster serving none of the observability CRDs = %v, want nil: "+
+			"a kind the cluster does not serve is not a failure to converge", err)
+	}
+
+	// Both controls for everything below, and Fatal for that reason. The objects
+	// really did not reach the cluster — so the successful pass above is tolerance
+	// rather than a reconcile that quietly wrote them anyway — and the tolerating
+	// branch is the one that let it through, rather than some other swallow.
+	for _, gvk := range unservedKinds {
+		stub := &unstructured.Unstructured{}
+		stub.SetGroupVersionKind(gvk)
+		err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, stub)
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("get %s: error = %v, want NotFound (its apply was answered with a no-kind match)", gvk.Kind, err)
+		}
+	}
+	skipped := 0
+	for _, message := range *logged {
+		if message == logOwnedObjectSkipped {
+			skipped++
+		}
+	}
+	if skipped != len(unservedKinds) {
+		t.Fatalf("logged %v, want %d %q lines: a skip nobody can see is a cluster nobody can fix",
+			*logged, len(unservedKinds), logOwnedObjectSkipped)
+	}
+
+	// The objects whose kinds the cluster does serve were still written. The
+	// Deployment and the Service say the injector matched only the unstructured
+	// applies; the dashboard ConfigMap is applied after all three skipped ones, so
+	// it says a tolerated skip did not end the pass.
+	getDeployment(ctx, t, namespace, app.Name)
+	getService(ctx, t, namespace, app.Name)
+	getConfigMap(ctx, t, namespace, app.Name+"-dashboard")
+
+	// envtest runs no Deployment controller, so the status it would have written
+	// is written here — the same accepted fake, and for the same reason, as
+	// TestReconcileMarksTheAppReadyWhenAllReplicasAreAvailable.
+	dep := getDeployment(ctx, t, namespace, app.Name)
+	dep.Status.ObservedGeneration = dep.Generation
+	dep.Status.Replicas = 1
+	dep.Status.ReadyReplicas = 1
+	dep.Status.AvailableReplicas = 1
+	dep.Status.UpdatedReplicas = 1
+	if err := c.Status().Update(ctx, dep); err != nil {
+		t.Fatalf("write Deployment status: %v", err)
+	}
+
+	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
+		t.Fatalf("Reconcile after the Deployment became available: %v", err)
+	}
+
+	ready := meta.FindStatusCondition(getApp(ctx, t, namespace, app.Name).Status.Conditions, platformv1alpha1.ConditionReady)
+	if ready == nil {
+		t.Fatalf("no %q condition, want one", platformv1alpha1.ConditionReady)
+	}
+	if ready.Status != metav1.ConditionTrue || ready.Reason != conditionReasonAvailable {
+		t.Errorf("%s = %q/%q, want %q/%q: a cluster deliberately without prometheus-operator is in its "+
+			"expected configuration, not degraded", platformv1alpha1.ConditionReady,
+			ready.Status, ready.Reason, metav1.ConditionTrue, conditionReasonAvailable)
+	}
+
+	// Every event from both passes, not just the last: the skips happened on each
+	// of them, and a Warning raised on either is one an operator would see on every
+	// reconcile this cluster ever runs.
+	for _, reason := range recordedReasons(t, recorder) {
+		if strings.HasPrefix(reason, corev1.EventTypeWarning) {
+			t.Errorf("recorded event %q, want no %s: the skipped CRDs are the cluster's normal state",
+				reason, corev1.EventTypeWarning)
+		}
+	}
+}
+
 // A ManagedApp the API server no longer holds is not an error and needs no
 // requeue, because teardown has already run: the finalizer is what kept the CR
 // readable until the Deployment and the Service were gone, so a Get that returns
@@ -1799,8 +2678,56 @@ func TestReconcileStoresTheFinalizerAndConvergesBothOwnedObjectsInOnePass(t *tes
 	getService(ctx, t, namespace, app.Name)
 }
 
-// The milestone's central claim, end to end: deleting a ManagedApp removes the
-// two objects bosun created and only then lets the CR go.
+// ownedObjectStubs names every object one ManagedApp owns, as empty objects a
+// Get can be issued against. Each call builds a fresh set, because a Get fills
+// the object it is handed and a reused one would answer the second question with
+// the first one's contents.
+//
+// It is a list of stubs rather than of getters so that the same set states both
+// halves of a teardown claim — every object is there beforehand, and none is
+// afterwards — from one place. The kind is carried alongside because a NotFound
+// on the wrong object is otherwise reported as `*v1.ConfigMap`, and two of the
+// six are ConfigMaps to a reader who does not know which name is whose.
+func ownedObjectStubs(t *testing.T, namespace, name string) []struct {
+	kind string
+	obj  client.Object
+} {
+	t.Helper()
+
+	objectMeta := metav1.ObjectMeta{Namespace: namespace, Name: name}
+	stubs := []struct {
+		kind string
+		obj  client.Object
+	}{
+		{"Deployment", &appsv1.Deployment{ObjectMeta: objectMeta}},
+		{"Service", &corev1.Service{ObjectMeta: objectMeta}},
+		{serviceMonitorGVK.Kind, newThirdPartyObject(serviceMonitorGVK, namespace, name, nil)},
+		{prometheusRuleGVK.Kind, newThirdPartyObject(prometheusRuleGVK, namespace, name, nil)},
+		{otelCollectorGVK.Kind, newThirdPartyObject(otelCollectorGVK, namespace, name, nil)},
+		// The one owned object that does not take the CR's own name.
+		{"dashboard ConfigMap", &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      name + "-dashboard",
+		}}},
+	}
+
+	// The list and the constant must not drift apart: the Deleted events are
+	// counted against ownedObjectCount, and a list that lost an entry would agree
+	// with a teardown that had lost the same one.
+	if len(stubs) != ownedObjectCount {
+		t.Fatalf("owned object stubs = %d, want %d (ownedObjectCount)", len(stubs), ownedObjectCount)
+	}
+	return stubs
+}
+
+// The milestone's central claim, end to end: deleting a ManagedApp removes every
+// object bosun created and only then lets the CR go.
+//
+// All six, in one pass, is the part M6 put at risk. Four of them were added to
+// ensureOwnedObjects and to tearDown separately, and nothing but a check on the
+// cluster couples the two lists — an object converged but never deleted survives
+// its owner here, where envtest runs no garbage collector to hide the omission,
+// exactly as it would on a cluster whose owner references were stripped.
 //
 // The assertion made *before* the second reconcile is the load-bearing one. It
 // is the only place the finalizer's blocking is visible at all: a CR that is
@@ -1819,8 +2746,16 @@ func TestDeletingAManagedAppTearsDownItsOwnedObjectsAndRemovesTheFinalizer(t *te
 	if err := reconcileOnce(ctx, t, reconciler, namespace, app.Name); err != nil {
 		t.Fatalf("creating Reconcile: %v", err)
 	}
-	getDeployment(ctx, t, namespace, app.Name)
-	getService(ctx, t, namespace, app.Name)
+
+	// The control for the absences asserted after the teardown: every one of the
+	// six is in the API server first, so "NotFound" below is a deletion rather than
+	// an object that was never created.
+	for _, owned := range ownedObjectStubs(t, namespace, app.Name) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(owned.obj), owned.obj); err != nil {
+			t.Fatalf("get %s before the teardown: %v (it must exist for its absence afterwards to mean anything)",
+				owned.kind, err)
+		}
+	}
 
 	// Drained so the Deleted events counted below are this test's teardown and not
 	// the creation's leftovers.
@@ -1840,14 +2775,8 @@ func TestDeletingAManagedAppTearsDownItsOwnedObjectsAndRemovesTheFinalizer(t *te
 		t.Fatalf("teardown Reconcile: %v", err)
 	}
 
-	for _, owned := range []struct {
-		kind string
-		obj  client.Object
-	}{
-		{"Deployment", &appsv1.Deployment{}},
-		{"Service", &corev1.Service{}},
-	} {
-		err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: app.Name}, owned.obj)
+	for _, owned := range ownedObjectStubs(t, namespace, app.Name) {
+		err := c.Get(ctx, client.ObjectKeyFromObject(owned.obj), owned.obj)
 		if !apierrors.IsNotFound(err) {
 			t.Errorf("get %s after teardown: error = %v, want NotFound", owned.kind, err)
 		}
@@ -1867,8 +2796,9 @@ func TestDeletingAManagedAppTearsDownItsOwnedObjectsAndRemovesTheFinalizer(t *te
 			deleted++
 		}
 	}
-	if deleted != 2 {
-		t.Errorf("Deleted events = %d, want 2 (Deployment and Service); got %v", deleted, reasons)
+	if deleted != ownedObjectCount {
+		t.Errorf("Deleted events = %d, want %d (one per owned object); got %v",
+			deleted, ownedObjectCount, reasons)
 	}
 
 	// A teardown that worked says so and nothing else. The warning a rejected
@@ -1901,13 +2831,22 @@ func TestTeardownIsIdempotentWhenTheOwnedObjectsAreAlreadyGone(t *testing.T) {
 	}
 
 	// Deleted by hand, which is what stands in for the earlier teardown pass this
-	// one is resuming after.
+	// one is resuming after. Every owned object, not just the two workload ones:
+	// a single survivor would be deleted by the pass below and would announce it,
+	// which is the silence half of the claim.
 	objectMeta := metav1.ObjectMeta{Namespace: namespace, Name: app.Name}
-	if err := c.Delete(ctx, &appsv1.Deployment{ObjectMeta: objectMeta}); err != nil {
-		t.Fatalf("delete the owned Deployment by hand: %v", err)
+	owned := []client.Object{
+		&appsv1.Deployment{ObjectMeta: objectMeta},
+		&corev1.Service{ObjectMeta: objectMeta},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: app.Name + "-dashboard"}},
+		newThirdPartyObject(serviceMonitorGVK, namespace, app.Name, nil),
+		newThirdPartyObject(prometheusRuleGVK, namespace, app.Name, nil),
+		newThirdPartyObject(otelCollectorGVK, namespace, app.Name, nil),
 	}
-	if err := c.Delete(ctx, &corev1.Service{ObjectMeta: objectMeta}); err != nil {
-		t.Fatalf("delete the owned Service by hand: %v", err)
+	for _, obj := range owned {
+		if err := c.Delete(ctx, obj); err != nil {
+			t.Fatalf("delete the owned %T %s by hand: %v", obj, obj.GetName(), err)
+		}
 	}
 	recordedReasons(t, recorder)
 
@@ -2169,7 +3108,7 @@ func TestTeardownReportsAWarningWhenAnOwnedDeleteIsRejected(t *testing.T) {
 	}
 }
 
-// Both children refused is the one shape that produces a multi-line error:
+// Two owned deletes refused is the one shape that produces a multi-line error:
 // tearDown joins the two delete failures, and errors.Join's Error() separates
 // them with a newline. `kubectl describe` renders events in a table, one row per
 // event, so a newline in the message breaks the table apart at exactly the
@@ -2201,12 +3140,22 @@ func TestTeardownReportsASingleLineWarningWhenBothOwnedDeletesAreRejected(t *tes
 	}
 
 	// Read raw rather than through recordedReasons, which keeps only the type and
-	// the reason — the message is the whole claim here.
+	// the reason — the message is the whole claim here. Selected out of the pass's
+	// events rather than taken as the first one: the four objects the injector
+	// leaves alone are deleted successfully in the same pass and announce
+	// themselves, so the Warning is not the only event on the channel.
 	var warning string
-	select {
-	case warning = <-recorder.Events:
-	default:
-		t.Fatal("no event recorded, want a Warning naming both rejected deletes")
+	for {
+		var raw string
+		select {
+		case raw = <-recorder.Events:
+		default:
+			t.Fatal("no Warning recorded, want one naming both rejected deletes")
+		}
+		if strings.HasPrefix(raw, corev1.EventTypeWarning+" "+eventReasonReconcileFailed) {
+			warning = raw
+			break
+		}
 	}
 
 	if strings.Contains(warning, "\n") {

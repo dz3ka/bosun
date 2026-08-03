@@ -24,14 +24,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// The two GroupVersionKinds bosun writes without a typed Go import, spelled out
+// The five GroupVersionKinds bosun writes without a typed Go import, spelled out
 // as the literals they are for the same reason the event reasons in
 // managedapp_envtest_test.go are restated there: what identifies a resource to the
 // API server is these three strings, and the vendored CRDs are the only thing that
 // makes them resolvable at all.
 var (
-	cnpgClusterGVK   = schema.GroupVersionKind{Group: "postgresql.cnpg.io", Version: "v1", Kind: "Cluster"}
-	redpandaTopicGVK = schema.GroupVersionKind{Group: "cluster.redpanda.com", Version: "v1alpha2", Kind: "Topic"}
+	cnpgClusterGVK    = schema.GroupVersionKind{Group: "postgresql.cnpg.io", Version: "v1", Kind: "Cluster"}
+	redpandaTopicGVK  = schema.GroupVersionKind{Group: "cluster.redpanda.com", Version: "v1alpha2", Kind: "Topic"}
+	serviceMonitorGVK = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
+	prometheusRuleGVK = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "PrometheusRule"}
+	otelCollectorGVK  = schema.GroupVersionKind{Group: "opentelemetry.io", Version: "v1beta1", Kind: "OpenTelemetryCollector"}
 )
 
 func TestVendoredThirdPartyCRDsAreInstalled(t *testing.T) {
@@ -105,6 +108,155 @@ func TestVendoredThirdPartyCRDsAreInstalled(t *testing.T) {
 		// vendored CRD never installed and the test is proving nothing.
 		if !apierrors.IsInvalid(err) {
 			t.Errorf("create Redpanda Topic error = %v, want an Invalid from the CRD's CEL validation", err)
+		}
+	})
+
+	// bosun's ManagedApp Service is deliberately unnamed on its port, so the
+	// ServiceMonitor M6 creates has to address it by targetPort, not port. This
+	// subtest is what settles whether endpoints[].targetPort is still served in
+	// the pinned schema, not just whether ServiceMonitor round-trips at all.
+	t.Run("a minimal ServiceMonitor using targetPort round-trips", func(t *testing.T) {
+		// spec.selector and spec.endpoints are both required; targetPort is the
+		// only field this subtest cares about on the one endpoint.
+		serviceMonitor := newThirdPartyObject(serviceMonitorGVK, namespace, "vendored-service-monitor", map[string]any{
+			"selector": map[string]any{
+				"matchLabels": map[string]any{"app.kubernetes.io/name": "vendored-service-monitor"},
+			},
+			"endpoints": []any{
+				map[string]any{"targetPort": "http"},
+			},
+		})
+		if err := c.Create(ctx, serviceMonitor); err != nil {
+			t.Fatalf("create ServiceMonitor: %v", err)
+		}
+
+		stored := getThirdPartyObject(ctx, t, c, serviceMonitorGVK, namespace, "vendored-service-monitor")
+		endpoints, found, err := unstructured.NestedSlice(stored.Object, "spec", "endpoints")
+		if err != nil {
+			t.Fatalf("read spec.endpoints: %v", err)
+		}
+		if !found || len(endpoints) != 1 {
+			t.Fatalf("spec.endpoints = %v, want exactly one endpoint", endpoints)
+		}
+		endpoint, ok := endpoints[0].(map[string]any)
+		if !ok {
+			t.Fatalf("spec.endpoints[0] = %#v, want an object", endpoints[0])
+		}
+		if targetPort, _ := endpoint["targetPort"].(string); targetPort != "http" {
+			t.Errorf("spec.endpoints[0].targetPort = %q, want %q", targetPort, "http")
+		}
+	})
+
+	t.Run("a minimal PrometheusRule round-trips", func(t *testing.T) {
+		// spec has no required fields at all, but a round trip that never writes
+		// anything under spec would not prove the schema is being enforced for
+		// real, so this sends the smallest rule group the CRD actually defines:
+		// a named group with one rule, and a rule needs only expr.
+		rule := newThirdPartyObject(prometheusRuleGVK, namespace, "vendored-prometheus-rule", map[string]any{
+			"groups": []any{
+				map[string]any{
+					"name": "vendored-prometheus-rule",
+					"rules": []any{
+						map[string]any{"expr": "up"},
+					},
+				},
+			},
+		})
+		if err := c.Create(ctx, rule); err != nil {
+			t.Fatalf("create PrometheusRule: %v", err)
+		}
+
+		stored := getThirdPartyObject(ctx, t, c, prometheusRuleGVK, namespace, "vendored-prometheus-rule")
+		groups, found, err := unstructured.NestedSlice(stored.Object, "spec", "groups")
+		if err != nil {
+			t.Fatalf("read spec.groups: %v", err)
+		}
+		if !found || len(groups) != 1 {
+			t.Fatalf("spec.groups = %v, want exactly one group", groups)
+		}
+		group, ok := groups[0].(map[string]any)
+		if !ok {
+			t.Fatalf("spec.groups[0] = %#v, want an object", groups[0])
+		}
+		if name, _ := group["name"].(string); name != "vendored-prometheus-rule" {
+			t.Errorf("spec.groups[0].name = %q, want %q", name, "vendored-prometheus-rule")
+		}
+	})
+
+	t.Run("a minimal OpenTelemetryCollector v1beta1 round-trips", func(t *testing.T) {
+		// spec.config is the only required spec field, but the CRD nests further
+		// required fields inside it: receivers, exporters, and service are all
+		// required, and service.pipelines requires each pipeline to name its own
+		// receivers and exporters.
+		collector := newThirdPartyObject(otelCollectorGVK, namespace, "vendored-otel-collector", map[string]any{
+			"config": map[string]any{
+				"receivers": map[string]any{
+					"otlp": map[string]any{
+						"protocols": map[string]any{"grpc": map[string]any{}},
+					},
+				},
+				"exporters": map[string]any{
+					"debug": map[string]any{},
+				},
+				"service": map[string]any{
+					"pipelines": map[string]any{
+						"traces": map[string]any{
+							"receivers": []any{"otlp"},
+							"exporters": []any{"debug"},
+						},
+					},
+				},
+			},
+		})
+		if err := c.Create(ctx, collector); err != nil {
+			t.Fatalf("create OpenTelemetryCollector: %v", err)
+		}
+
+		stored := getThirdPartyObject(ctx, t, c, otelCollectorGVK, namespace, "vendored-otel-collector")
+		receivers, found, err := unstructured.NestedStringSlice(stored.Object, "spec", "config", "service", "pipelines", "traces", "receivers")
+		if err != nil {
+			t.Fatalf("read spec.config.service.pipelines.traces.receivers: %v", err)
+		}
+		if !found || len(receivers) != 1 {
+			t.Fatalf("spec.config.service.pipelines.traces.receivers = %v, want exactly [otlp]", receivers)
+		}
+		if receivers[0] != "otlp" {
+			t.Errorf("spec.config.service.pipelines.traces.receivers[0] = %q, want %q", receivers[0], "otlp")
+		}
+	})
+
+	// This is the case the vendoring exists for on the OpenTelemetryCollector
+	// kind: the API server, not bosun, is what enforces that a config missing
+	// exporters is not a valid collector. exporters is dropped from an otherwise
+	// valid config, so this trips the CRD's own required-field check rather than
+	// any other constraint.
+	t.Run("an OpenTelemetryCollector config omitting exporters is rejected", func(t *testing.T) {
+		collector := newThirdPartyObject(otelCollectorGVK, namespace, "vendored-otel-collector-no-exporters", map[string]any{
+			"config": map[string]any{
+				"receivers": map[string]any{
+					"otlp": map[string]any{
+						"protocols": map[string]any{"grpc": map[string]any{}},
+					},
+				},
+				"service": map[string]any{
+					"pipelines": map[string]any{
+						"traces": map[string]any{
+							"receivers": []any{"otlp"},
+							"exporters": []any{"debug"},
+						},
+					},
+				},
+			},
+		})
+
+		err := c.Create(ctx, collector)
+		if err == nil {
+			t.Fatal("create OpenTelemetryCollector error = nil, want the schema's required exporters field to reject it")
+		}
+		// Invalid specifically, not merely non-nil: a NotFound here would mean the
+		// vendored CRD never installed and the test is proving nothing.
+		if !apierrors.IsInvalid(err) {
+			t.Errorf("create OpenTelemetryCollector error = %v, want an Invalid from the CRD's required-field validation", err)
 		}
 	})
 }
