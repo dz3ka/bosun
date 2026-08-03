@@ -36,11 +36,18 @@ jobs:
       - name: test
         run: make test
 
-  # The live proof: a kind cluster, the manager running out-of-cluster against it,
-  # a TTL that actually elapses and a stack the operator must refuse to adopt.
-  # It runs on pull requests, like every other job here, because a change that
-  # breaks it has to be stopped before it merges — the guard it covers
-  # (ADR-0037) lives in code an unrelated refactor can reach.
+  # The live proofs: kind clusters, the manager running out-of-cluster against
+  # them, a TTL that actually elapses, a stack the operator must refuse to adopt,
+  # and a conformance suite that deletes owned objects out from under a manager
+  # built with -race. They run on pull requests, like every other job here,
+  # because a change that breaks either has to be stopped before it merges — the
+  # guards they cover (ADR-0037, ADR-0055) live in code an unrelated refactor can
+  # reach.
+  #
+  # Both are steps of one job rather than a job each. They need the same four
+  # things — a checkout, a Go toolchain, a kind binary, and the path filter below
+  # — and the filter is boundary logic that decides whether *any* cluster starts.
+  # A second job would carry a second copy of it to drift out of sync.
   #
   # What limits it is a path filter, not a weaker trigger. GitHub has no
   # per-job `paths:`, and putting one on this workflow's `on:` would filter
@@ -49,12 +56,16 @@ jobs:
   # documentation changed. Fail-closed, twice over — a comparison that errors
   # fails the job, and one that reports no changed files at all is treated as
   # broken and runs the proof anyway.
-  preview-e2e:
+  live-e2e:
     runs-on: ubuntu-latest
     # The one job here that can hang rather than fail: a `kind create` that never
-    # gets a control plane holds the runner for GitHub's six-hour default. Half an
-    # hour is several times what the proof takes and still bounded.
-    timeout-minutes: 30
+    # gets a control plane holds the runner for GitHub's six-hour default. The
+    # budget covers both suites and keeps the original job's margin — several
+    # times measured runtime, not a stopwatch. `make chaos-e2e` was measured at
+    # 1m22s and 1m27s on a developer host, on top of preview-e2e's minutes, and
+    # a runner is slower than that host at everything the two do most of:
+    # pulling images and creating a kind cluster each.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,9 +100,10 @@ jobs:
         if: steps.filter.outputs.run == 'true'
         uses: helm/kind-action@v1
         with:
-          # The action installs the binary and stops there: the cluster belongs
-          # to hack/preview-e2e.sh, so that a developer running `make
-          # preview-e2e` and this job exercise the same setup rather than two.
+          # The action installs the binary and stops there: the clusters belong
+          # to hack/preview-e2e.sh and hack/chaos-e2e.sh, so that a developer
+          # running `make preview-e2e` or `make chaos-e2e` and this job exercise
+          # the same setup rather than two.
           install_only: true
       - name: preview environment end-to-end
         if: steps.filter.outputs.run == 'true'
@@ -102,6 +114,16 @@ jobs:
           # engine kind-action's images were pulled with.
           KIND_EXPERIMENTAL_PROVIDER: docker
         run: make preview-e2e
+      - name: chaos conformance suite
+        # After the step above and never beside it. Both run a manager
+        # out-of-cluster on 127.0.0.1:8080 and :8081 — const addresses, not flags
+        # (ADR-0006) — and both scripts refuse to start when something already
+        # holds those ports. Sequential steps of one job is what keeps that true;
+        # two jobs on two runners would only be safe by accident.
+        if: steps.filter.outputs.run == 'true'
+        env:
+          KIND_EXPERIMENTAL_PROVIDER: docker
+        run: make chaos-e2e
 
   lint:
     runs-on: ubuntu-latest

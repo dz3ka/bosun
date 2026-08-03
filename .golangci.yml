@@ -5,6 +5,14 @@
 version: "2"
 run:
   tests: true
+  # internal/chaos is behind `//go:build chaos` (ADR-0060), so without the tag
+  # here the linter cannot see the package at all — no build, no findings, and a
+  # green run that means nothing about ~2k lines of test code. Listing it lints
+  # the suite exactly as `go test -tags chaos` compiles it; `unused` in
+  # particular is why it matters, since a helper nobody calls is invisible
+  # otherwise.
+  build-tags:
+    - chaos
 linters:
   enable:
     - bodyclose      # http response bodies closed

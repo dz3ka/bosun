@@ -23,7 +23,7 @@ export KIND_EXPERIMENTAL_PROVIDER
 # expanded once here instead of recursing.
 export PATH := $(PATH):$(shell go env GOPATH)/bin:$(HOME)/.local/bin
 
-.PHONY: all build generate manifests test vet lint tidy gitops-render preview-e2e dev-up dev-install dev-run dev-down clean
+.PHONY: all build generate manifests test vet lint tidy gitops-render preview-e2e chaos-e2e dev-up dev-install dev-run dev-down clean
 
 all: build
 
@@ -76,6 +76,16 @@ gitops-render:
 ## clock but the one a test writes, so neither claim can be made there.
 preview-e2e:
 	hack/preview-e2e.sh
+
+## chaos-e2e: drive the operator through failures on a real cluster, manager under the race detector (needs kind, kubectl, a container engine)
+## Around a minute and a half (measured: 1m22s and 1m27s), and a second cluster
+## of its own: it kills and restarts the
+## manager mid-flight, so what it proves is convergence *after* a failure —
+## which needs a kubelet running real pods and a kube-controller-manager moving
+## real replicas, neither of which envtest has. The suite is behind a `chaos`
+## build tag, so `make test` above cannot see it and it cannot silently skip.
+chaos-e2e:
+	hack/chaos-e2e.sh
 
 ## dev-up: create the local kind cluster (--wait turns a hung start into a failure)
 dev-up:

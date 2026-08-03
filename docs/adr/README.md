@@ -98,3 +98,5 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0057](0057-the-hard-tiers-message-points-at-the-resolved-handoffs-directory.md) | The context guard's hard tier points at the resolved handoffs directory | Accepted · edits 0038's message · third decision on the hook tuned by 0033 |
 | [0058](0058-the-house-adr-length-overrides-the-kits-generic-figure.md) | The house ADR length overrides the kit's generic ≤30-line figure | Accepted |
 | [0059](0059-the-handoff-quotes-the-context-guard-firing-verbatim.md) | The handoff doc quotes the `[context-guard]` firing verbatim | Accepted · extends 0038 |
+| [0060](0060-the-chaos-suite-is-a-go-package-behind-a-build-tag.md) | The chaos suite is a Go package behind a `chaos` build tag, not a third bash script | Accepted · applies 0002 · adds a tier above 0042 |
+| [0061](0061-a-negative-assertion-settles-on-quiescence-not-readiness.md) | A negative assertion settles on quiescence, not on readiness | Accepted · constrains 0060 · reads on 0055 |

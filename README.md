@@ -628,6 +628,47 @@ The e2e waits out a real minute of wall clock, which is a **knowing exception**
 to this repo's no-sleeps-in-tests rule, scoped to acceptance runs only — a fake
 clock cannot prove a deadline fires in a real cluster.
 
+## Chaos conformance suite — RUN
+
+The tier above both of those (PRD F11). It is a Go test package behind a `chaos`
+build tag, not a script
+([ADR-0060](docs/adr/0060-the-chaos-suite-is-a-go-package-behind-a-build-tag.md)),
+and it drives the operator through failures on a cluster of its own with the
+manager built under the **race detector**:
+
+```bash
+make chaos-e2e       # its own kind cluster, deleted on exit; ~1m25s measured
+```
+
+Fourteen scenarios, each reporting independently: an owned `Deployment` and
+`Service` deleted out from under a running manager; a foreign server-side apply
+that mutates a field bosun owns; a child `ManagedApp` deleted under its
+`PaymentStack` and a child `PaymentStack` deleted under its `PreviewEnvironment`;
+the manager `SIGKILL`ed mid-reconcile; and an object deleted while the manager is
+down, repaired by the LIST its cache does at startup. Measured on the run that
+accepted it: watched children came back in **~1–2 s** against a 120 s budget,
+child custom resources in **1–2 s** against 180 s, and **no `DATA RACE` appeared
+in any of the seven manager logs**.
+
+- **Known limit — six owned kinds are watched by nothing, and a deleted one
+  stays deleted indefinitely.** `SetupWithManager` `Owns()` only the `Deployment`
+  and the `Service`; the `ServiceMonitor`, `PrometheusRule`,
+  `OpenTelemetryCollector`, `<app>-dashboard` `ConfigMap`, CloudNativePG
+  `Cluster` and Redpanda `Topic` are applied on **every** reconcile pass but
+  trigger none, and there is **no periodic resync anywhere in this operator**.
+  Deleting one is therefore not self-healed at all — not slowly, not eventually —
+  until something unrelated reconciles the parent. That is
+  [ADR-0055](docs/adr/0055-an-owned-object-is-pre-read-only-if-the-controller-already-owns-it.md)'s
+  price, paid knowingly, and the suite encodes it as six **positive conformance
+  cases** rather than skipping it: all six are deleted together, asserted still
+  absent through a shared 10 s quiet window, and then asserted back within 30 s
+  once the parent is touched. A future watch that closed the gap would fail the
+  first half — which is the point of writing the contract down as a test.
+- **Known limit:** a `PaymentStack` never reaches `Ready` here either, for the
+  same reason it does not under `make preview-e2e` — nothing reconciles the CNPG
+  `Cluster` or the `Topic`s its readiness folds in. Every stack scenario asserts
+  on child objects existing, which is a fact about what bosun wrote.
+
 ## SLO burn-rate alerts
 
 Every `ManagedApp` owns a `PrometheusRule` carrying two multi-window burn-rate
@@ -679,12 +720,13 @@ config/
   samples/      example ManagedApp custom resource
 internal/
   controller/   ManagedApp reconciler, owned-object builders, condition derivation
-hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh + preview-e2e.sh (not)
+  chaos/        the conformance suite; every file is a _test.go behind `//go:build chaos`
+hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh + preview-e2e.sh + chaos-e2e.sh (not)
 docs/
   adr/          architecture decision records
   learning/     per-milestone Go/Kubernetes lessons
 .github/
-  workflows/    CI (build, vet, lint, codegen-drift, race tests, gitops render, preview e2e)
+  workflows/    CI (build, vet, lint, codegen-drift, race tests, gitops render, live e2e: preview + chaos)
                 plus preview-environment.yml, the reusable per-PR preview workflow
 ```
 

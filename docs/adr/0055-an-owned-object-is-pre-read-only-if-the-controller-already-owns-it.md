@@ -1,6 +1,6 @@
 # ADR-0055: An owned object is pre-read only if the controller already `Owns()` it
 
-- **Status:** Accepted · scopes [ADR-0017](0017-teardown-is-reported-with-events-not-only-logs.md)'s create-side counterpart · extends [ADR-0022](0022-unstructured-apply-for-kinds-without-apply-configurations.md)
+- **Status:** Accepted · scopes [ADR-0017](0017-teardown-is-reported-with-events-not-only-logs.md)'s create-side counterpart · extends [ADR-0022](0022-unstructured-apply-for-kinds-without-apply-configurations.md) · its unwatched consequence is pinned as conformance by [ADR-0060](0060-the-chaos-suite-is-a-go-package-behind-a-build-tag.md)
 - **Date:** 2026-08-03
 - **Deciders:** Bogdan Dzekic
 
@@ -53,3 +53,14 @@ Six owned objects cost zero added API round trips per reconcile.
 `TestReconcileDoesNotPreReadUnwatchedObjects` pins it, and the envtest suite asserts the created kinds
 are exactly `{Deployment, Service}`, so reintroducing a pre-read fails loudly. The cost is that four
 of six objects announce their creation to nobody; `Deleted` events and the objects are the record.
+
+The other cost was named later, by the suite that had to assert against it. Nothing watches those six
+and this operator has **no periodic resync**, so a deleted `ServiceMonitor`, `PrometheusRule`,
+`OpenTelemetryCollector`, dashboard `ConfigMap`, CNPG `Cluster` or `Topic` stays deleted
+*indefinitely* — until an unrelated event reconciles its parent. That is narrower than PRD F11's
+"owned resources converge within 2 minutes", and the discrepancy is resolved in this ADR's favour:
+the decision stands and the gap is documented rather than closed. `internal/chaos`'s scenarios
+**S6a–f** encode it as six positive conformance cases — all six deleted at once and asserted still
+absent through a shared quiet window, then asserted restored once the parent is touched
+([ADR-0060](0060-the-chaos-suite-is-a-go-package-behind-a-build-tag.md)). A future watch would fail
+the first half, which is the intended alarm.
