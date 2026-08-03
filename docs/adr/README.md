@@ -84,3 +84,17 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0043](0043-the-untrusted-checkout-is-never-an-ancestor-of-bosuns-module-root.md) | The untrusted checkout is never an ancestor of bosun's module root | Accepted |
 | [0044](0044-the-render-disables-go-workspace-mode.md) | The render disables Go workspace mode | Accepted · extends 0043 |
 | [0045](0045-the-map-cap-moves-to-575-lines.md) | The codebase-map cap moves to ~575 lines, and ADR-0039's mechanism is untouched | Accepted · amends 0039 in part |
+| [0046](0046-dashboards-are-delivered-by-the-controller-as-an-owned-labelled-configmap.md) | Grafana dashboards are delivered by the controller, as an owned labelled ConfigMap | Accepted · extends 0013 |
+| [0047](0047-managedapp-status-keeps-its-shape-because-the-new-objects-carry-none.md) | `ManagedApp.status` keeps its exact shape, because the four new objects carry no status | Accepted · upholds 0008 and 0010 |
+| [0048](0048-a-missing-crd-is-success-on-both-the-apply-and-the-delete.md) | A kind the cluster does not serve is success, on the apply and on the delete alike | Accepted |
+| [0049](0049-the-sli-is-scrape-availability-with-two-multi-window-burn-rate-alerts.md) | The SLI is scrape availability, alerted on by two multi-window burn-rate rules | Accepted |
+| [0050](0050-the-dashboard-is-rendered-by-a-json-round-trip-over-an-embedded-file.md) | The dashboard is rendered by a JSON round-trip over an embedded file, not by templating | Accepted |
+| [0051](0051-the-collector-is-a-sidecar-the-otel-operator-injects.md) | The OTel collector is a sidecar the OpenTelemetry Operator injects, not a container bosun writes | Accepted |
+| [0052](0052-no-new-managedapp-field-the-pipeline-exports-to-the-debug-exporter.md) | No new `ManagedApp` field — the collector pipeline exports to `debug` | Accepted |
+| [0053](0053-the-collector-config-lives-in-the-crs-spec-config.md) | The collector config lives in `OpenTelemetryCollector.spec.config`, not a ConfigMap | Accepted · extends 0046 |
+| [0054](0054-the-otel-half-adds-one-vendored-crd-applied-unstructured-and-unwatched.md) | The OTel half adds exactly one vendored CRD, applied unstructured and never watched | Accepted · applies 0022 and 0023 unchanged |
+| [0055](0055-an-owned-object-is-pre-read-only-if-the-controller-already-owns-it.md) | An owned object is pre-read only if the controller already `Owns()` it | Accepted · extends 0022 |
+| [0056](0056-a-fact-you-author-into-a-brief-is-checked-like-a-fact-you-inherit.md) | A fact you author into a brief is checked like a fact you inherit | Accepted · extends 0021 |
+| [0057](0057-the-hard-tiers-message-points-at-the-resolved-handoffs-directory.md) | The context guard's hard tier points at the resolved handoffs directory | Accepted · edits 0038's message · third decision on the hook tuned by 0033 |
+| [0058](0058-the-house-adr-length-overrides-the-kits-generic-figure.md) | The house ADR length overrides the kit's generic ≤30-line figure | Accepted |
+| [0059](0059-the-handoff-quotes-the-context-guard-firing-verbatim.md) | The handoff doc quotes the `[context-guard]` firing verbatim | Accepted · extends 0038 |
