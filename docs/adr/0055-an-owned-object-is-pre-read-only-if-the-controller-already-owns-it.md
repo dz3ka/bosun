@@ -54,13 +54,18 @@ Six owned objects cost zero added API round trips per reconcile.
 are exactly `{Deployment, Service}`, so reintroducing a pre-read fails loudly. The cost is that four
 of six objects announce their creation to nobody; `Deleted` events and the objects are the record.
 
-The other cost was named later, by the suite that had to assert against it. Nothing watches those six
-and this operator has **no periodic resync**, so a deleted `ServiceMonitor`, `PrometheusRule`,
-`OpenTelemetryCollector`, dashboard `ConfigMap`, CNPG `Cluster` or `Topic` stays deleted
-*indefinitely* — until an unrelated event reconciles its parent. That is narrower than PRD F11's
-"owned resources converge within 2 minutes", and the discrepancy is resolved in this ADR's favour:
-the decision stands and the gap is documented rather than closed. `internal/chaos`'s scenarios
-**S6a–f** encode it as six positive conformance cases — all six deleted at once and asserted still
-absent through a shared quiet window, then asserted restored once the parent is touched
+The other cost was named later, by the suite that had to assert against it. Nothing watches those
+**four** — the `ServiceMonitor`, `PrometheusRule`, `OpenTelemetryCollector` and dashboard `ConfigMap`
+— and this operator has **no periodic resync**, so a deleted one stays deleted *indefinitely*, until
+an unrelated event reconciles its parent. That is narrower than PRD F11's "owned resources converge
+within 2 minutes", and the discrepancy is resolved in this ADR's favour: the decision stands and the
+gap is documented rather than closed. `internal/chaos`'s scenarios **S6a–d** encode it as four
+positive conformance cases — all deleted at once and asserted still absent through a shared quiet
+window, then asserted restored once the parent is touched
 ([ADR-0060](0060-the-chaos-suite-is-a-go-package-behind-a-build-tag.md)). A future watch would fail
 the first half, which is the intended alarm.
+
+> **Amended by [ADR-0066](0066-a-third-party-child-is-watched-if-and-only-if-the-cluster-serves-its-crd.md):**
+> this paragraph originally read *six*, counting the CNPG `Cluster` and the Redpanda `Topic`.
+> `PaymentStack` now `Owns()` both where the cluster serves the kind, so they are watched and have
+> moved to a positive scenario. The Decision above is untouched.

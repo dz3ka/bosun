@@ -23,7 +23,7 @@ export KIND_EXPERIMENTAL_PROVIDER
 # expanded once here instead of recursing.
 export PATH := $(PATH):$(shell go env GOPATH)/bin:$(HOME)/.local/bin
 
-.PHONY: all build generate manifests test vet lint tidy gitops-render preview-e2e chaos-e2e dev-up dev-install dev-run dev-down clean
+.PHONY: all build generate manifests test vet lint tidy gitops-render preview-e2e chaos-e2e demo demo-down dev-up dev-install dev-run dev-down clean
 
 all: build
 
@@ -86,6 +86,26 @@ preview-e2e:
 ## build tag, so `make test` above cannot see it and it cannot silently skip.
 chaos-e2e:
 	hack/chaos-e2e.sh
+
+## demo: stand up a fresh kind cluster, three operators and a live observable PaymentStack (needs kind, kubectl, helm, curl, jq, a container engine)
+## About four minutes (measured: 4m9s from no cluster) and a third cluster of its
+## own, `bosun-demo`. Unlike the two acceptance runs above, this one is not here
+## to prove something and vanish: on success it leaves the cluster up, because
+## the cluster — Prometheus scraping the stack, Grafana serving its generated
+## dashboards — is the deliverable. `make demo-down` is how it goes away. The
+## flags all live in the script (which takes none), so this stays a
+## zero-argument verb like everything else here.
+demo:
+	hack/demo.sh
+
+## demo-down: delete the demo cluster and its durable kubeconfig
+## The name is written out rather than taken from a variable, unlike
+## $(KIND_CLUSTER) above: hack/demo.sh hard-codes the same string, and a cluster
+## name a developer could override here would only ever delete a cluster the
+## script had not created. bosun-demo belongs to the script; bosun-dev belongs to
+## whoever is developing.
+demo-down:
+	kind delete cluster --name bosun-demo && rm -rf $(LOCALBIN)/demo
 
 ## dev-up: create the local kind cluster (--wait turns a hung start into a failure)
 dev-up:

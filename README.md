@@ -339,7 +339,7 @@ make manifests  # regenerate the CRD YAML from the API types
 
 `generate` and `manifests` are deliberately *not* prerequisites of `build` or
 `test`: generation is explicit, and generated-code drift is a CI failure rather
-than something a local build silently repairs. There are 14 targets and no `help`
+than something a local build silently repairs. There are 18 targets and no `help`
 target — read the Makefile, it is short and each target carries a comment.
 
 ## GitOps delivery
@@ -669,6 +669,84 @@ in any of the seven manager logs**.
   `Cluster` or the `Topic`s its readiness folds in. Every stack scenario asserts
   on child objects existing, which is a fact about what bosun wrote.
 
+## Demo — RUN
+
+The capstone (PRD F9), and the only thing in this repository that installs
+somebody else's operators. One command takes a machine with no cluster to a
+`PaymentStack` running on a real CloudNativePG database and a real Redpanda
+broker, with Prometheus scraping both of its apps and Grafana serving the
+dashboards bosun generated for them — **zero manual steps**:
+
+```bash
+make demo            # its own kind cluster, left running on success; 4m22s-4m30s measured
+```
+
+**Two prerequisites beyond the Quickstart's:** `helm` and `jq`. Both are
+demo-only — nothing else here needs either — and both are checked, with `kind`,
+`kubectl`, `curl` and `go`, before anything can be mistaken for a result.
+
+It creates the kind cluster `bosun-demo` (never the `dev-*` one), Helm-installs
+kube-prometheus-stack, CloudNativePG and the Redpanda operator at exact pinned
+versions, brings up a single-broker Redpanda cluster for the stack's topics to
+point at, applies bosun's CRDs, runs the manager out-of-cluster against it and
+applies `config/demo/paymentstack.yaml`. Then it asserts — each failure naming
+its own remedy:
+
+1. the `PaymentStack` reports **`Ready=True`**, which is one assertion covering
+   every child: `deriveStackConditions` flips it only once both `ManagedApp`s,
+   the CloudNativePG `Cluster` and both `Topic`s say so about themselves, each
+   read off the API server. Nothing in the script writes a status.
+2. Prometheus answers `up{namespace="bosun-demo", service="<app>"} == 1` for
+   each app and has **loaded the rule groups** off each generated
+   `PrometheusRule`. The two `…SelectorNilUsesHelmValues: false` settings in
+   `config/demo/values-kube-prometheus-stack.yaml` are what make either true —
+   without them Prometheus ignores everything bosun writes, in silence, because
+   the generated objects carry no `release:` label.
+3. Grafana serves each dashboard **by the uid the controller generated** — read
+   off the `ConfigMap`, never recomputed here, since a second `sha256sum` in a
+   shell script would agree with a wrong controller as happily as with a right
+   one — and answers a query lifted out of that dashboard's own `Up` panel
+   through its datasource proxy.
+
+The cluster is the deliverable, so a **passing run leaves it up** and prints the
+`KUBECONFIG`, port-forward and Grafana-password lines a human needs; only the
+manager and the two port-forwards are stopped. A **failing run deletes it** —
+a half-built cluster is worse than none — after printing the tail of the manager
+and port-forward logs.
+
+```bash
+make demo-down       # delete the cluster and bin/demo/
+```
+
+- **The fifteen minutes are asserted, not asserted about.** The run fails if it
+  exceeds **900 s**, and prints its elapsed total on every path it can leave by,
+  passing or not.
+- **`make demo` takes no arguments**, like every target here. Teardown is
+  `make demo-down`, not a flag.
+- **Two host preflights run before the cluster does**, because discovering
+  either after four minutes is the annoying way to learn it: ports `8080`,
+  `8081`, `9090` and `3000` must be free, and `MemAvailable` must be at least
+  6 GiB. The second is a *host* property no kind config can fix — a kind node is
+  a container with no memory limit under podman or docker, and the stack it has
+  to hold comes to roughly 3 GB.
+- **The stand-in image is `prom/node-exporter:v1.9.1` on port 9100**, forced
+  rather than preferred: `ManagedAppSpec` carries no `args`, `env` or `command`,
+  so only an image that serves Prometheus exposition on its *default* port can
+  be scraped at all. The samples' `nginx` would 404 `/metrics`, `up` would read
+  0, and every panel and both burn-rate alerts would render as a total outage.
+- **No OpenTelemetry Operator is installed**, and its absence costs nothing a
+  human would see: the generated collector is a logged no-op on a cluster that
+  does not serve the kind
+  ([ADR-0048](docs/adr/0048-a-missing-crd-is-success-on-both-the-apply-and-the-delete.md)),
+  and what this demo renders is metrics and dashboards. Installing it would cost
+  cert-manager, a fourth chart and the memory for both.
+- **This is what found the watch gap.** On the first full run every child of the
+  stack converged and the stack still sat at `Ready=False`: the CNPG `Cluster`
+  went Ready 33 s after the last `ManagedApp` status event, and that event was
+  the last thing to wake the loop. `PaymentStackReconciler` now `Owns()` the
+  `Cluster` and the `Topic` as well, each registered only where the cluster
+  serves the kind — so a bare cluster still boots.
+
 ## SLO burn-rate alerts
 
 Every `ManagedApp` owns a `PrometheusRule` carrying two multi-window burn-rate
@@ -718,10 +796,11 @@ config/
   crd/vendor/   third-party CRDs vendored verbatim for envtest, outside the overlay
   gitops/       delivery: base CRs, envs/dev + envs/stage overlays, ArgoCD app-of-apps, unsynced secrets root
   samples/      example ManagedApp custom resource
+  demo/         the PaymentStack, Redpanda cluster and Helm values `make demo` applies
 internal/
   controller/   ManagedApp reconciler, owned-object builders, condition derivation
   chaos/        the conformance suite; every file is a _test.go behind `//go:build chaos`
-hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh + preview-e2e.sh + chaos-e2e.sh (not)
+hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh + preview-e2e.sh + chaos-e2e.sh + demo.sh (not)
 docs/
   adr/          architecture decision records
   learning/     per-milestone Go/Kubernetes lessons

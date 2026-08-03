@@ -1922,3 +1922,132 @@ func TestPaymentStackTeardownKeepsTheDatabaseWhileAManagedAppIsTerminating(t *te
 		return true
 	})
 }
+
+// The defect a live cluster found, as a test: on the demo cluster every child of
+// PaymentStack payments converged, but the CNPG Cluster went Ready 33 seconds
+// after the last ManagedApp status event, and nothing was watching it. The stack
+// sat at Ready=False/ChildNotReady naming that Cluster, with a frozen
+// lastTransitionTime, until `kubectl wait` gave up at 600 s. deriveStackConditions
+// was right every time it ran; it simply never ran again.
+//
+// So the order the children turn Ready in is the whole test. The ManagedApps go
+// first, the stack settles on its Cluster as the offender, and only then do the
+// Topics and — last — the Cluster acquire a status. Nothing but a watch on those
+// two kinds can wake the loop after that, and the test writes nothing to the
+// stack itself.
+//
+// It runs the PaymentStack reconciler alone. A ManagedApp controller in the same
+// manager would reconcile the child apps and overwrite the Ready conditions this
+// test fabricates on them, which is the state the stack has to be sitting in
+// before the Cluster moves.
+func TestPaymentStackBecomesReadyWhenItsDatabaseTurnsReadyLast(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+
+	// Namespace-scoped and name-validation-free for the reasons the teardown test
+	// above gives: this manager must not see the objects the direct-invocation
+	// tests create, and controller-runtime's name registry is process-global.
+	skipNameValidation := true
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+		Scheme:     testScheme,
+		Cache:      cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}},
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Controller: crconfig.Controller{SkipNameValidation: &skipNameValidation},
+	})
+	if err != nil {
+		t.Fatalf("build manager: %v", err)
+	}
+
+	stackReconciler := &controller.PaymentStackReconciler{
+		Client:   mgr.GetClient(),
+		Recorder: mgr.GetEventRecorderFor("paymentstack-controller"),
+	}
+	if err := stackReconciler.SetupWithManager(mgr); err != nil {
+		t.Fatalf("set up the PaymentStack controller: %v", err)
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		if err := <-stopped; err != nil {
+			t.Errorf("manager exited with error: %v", err)
+		}
+	})
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		t.Fatal("manager cache did not sync")
+	}
+
+	stack := createStack(ctx, t, namespace, "", sampleStackSpec())
+	clusterName := stack.Name + "--" + databaseChildSuffix
+	waitUntil(ctx, t, "every child of the stack exists", func(ctx context.Context) bool {
+		for _, app := range stack.Spec.Apps {
+			var child platformv1alpha1.ManagedApp
+			key := types.NamespacedName{Namespace: namespace, Name: stack.Name + "--" + app.Name}
+			if err := c.Get(ctx, key, &child); err != nil {
+				return false
+			}
+		}
+		for _, topic := range stack.Spec.Messaging.Topics {
+			if thirdPartyObjectIsGone(ctx, t, c, redpandaTopicGVK, namespace, stack.Name+"--"+topic.Name) {
+				return false
+			}
+		}
+		return !thirdPartyObjectIsGone(ctx, t, c, cnpgClusterGVK, namespace, clusterName)
+	})
+
+	for _, app := range stack.Spec.Apps {
+		markManagedAppReady(ctx, t, namespace, stack.Name+"--"+app.Name)
+	}
+
+	// The demo's frozen state, reproduced before anything else moves: the stack
+	// names its Cluster and has stopped writing. The same resourceVersion twice in
+	// a row is what "stopped" means here — a status write is itself a watch event
+	// on the stack, so a status that has held still across a poll interval has no
+	// pass left in flight that could pick up the writes below by accident.
+	settledAt := ""
+	waitUntil(ctx, t, "the stack settles at Ready=False naming its Cluster", func(ctx context.Context) bool {
+		stored, ok := readStack(ctx, c, namespace, stack.Name)
+		if !ok {
+			settledAt = ""
+			return false
+		}
+		ready := meta.FindStatusCondition(stored.Status.Conditions, platformv1alpha1.ConditionReady)
+		if ready == nil || ready.Status != metav1.ConditionFalse ||
+			ready.Reason != conditionReasonChildNotReady || !strings.Contains(ready.Message, clusterName) {
+			settledAt = ""
+			return false
+		}
+		settled := stored.ResourceVersion == settledAt
+		settledAt = stored.ResourceVersion
+		return settled
+	})
+
+	// The Cluster last, because it is the child the live run was waiting on: with
+	// no watch on these two kinds, every write below lands in silence.
+	for _, topic := range stack.Spec.Messaging.Topics {
+		markThirdPartyObjectReady(ctx, t, c, redpandaTopicGVK, namespace, stack.Name+"--"+topic.Name)
+	}
+	markThirdPartyObjectReady(ctx, t, c, cnpgClusterGVK, namespace, clusterName)
+
+	waitUntil(ctx, t, "the stack reports itself Ready without another write to it", func(ctx context.Context) bool {
+		stored, ok := readStack(ctx, c, namespace, stack.Name)
+		if !ok {
+			return false
+		}
+		ready := meta.FindStatusCondition(stored.Status.Conditions, platformv1alpha1.ConditionReady)
+		return ready != nil && ready.Status == metav1.ConditionTrue && ready.Reason == conditionReasonAvailable
+	})
+}
+
+// readStack is getStack for a poll: a failed read is a "not yet", not a fatal, so
+// the timeout is reported by the waitUntil that is actually waiting rather than
+// by whichever Get happened to be in flight when the deadline passed.
+func readStack(ctx context.Context, c client.Client, namespace, name string) (*platformv1alpha1.PaymentStack, bool) {
+	var stack platformv1alpha1.PaymentStack
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	if err := c.Get(ctx, key, &stack); err != nil {
+		return nil, false
+	}
+	return &stack, true
+}

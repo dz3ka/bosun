@@ -5,23 +5,23 @@
 | **Status** | Draft v1.0 |
 | **Language / stack** | Go 1.24+, kubebuilder/controller-runtime, Helm, ArgoCD, Terraform (bootstrap), OpenTelemetry/Prometheus/Grafana |
 | **Repo** | `bosun` |
-| **Portfolio role** | Platform-engineering / solutions-architect capstone; deployment backbone for Conduit and Tollgate |
+| **Portfolio role** | Platform-engineering / solutions-architect capstone; deployment backbone for payment-rail and Tollgate |
 | **Learning role** | Advanced Go (controller-runtime, reconcile loops) + infrastructure-as-code discipline |
 
 ## 1. Problem statement
 
-The portfolio's payment stack (Conduit, Tollgate) involves multiple services, Postgres, Kafka/Redpanda, Redis, secrets, chain RPC configuration, and an observability stack. Deploying that by hand-written YAML is error-prone and demonstrates nothing. Real platform teams solve this with golden paths: a small set of custom resources and GitOps automation that turn "I want a payment stack in this environment" into a declarative, reconciled, observable reality.
+The portfolio's payment stack (payment-rail, Tollgate) involves multiple services, Postgres, Kafka/Redpanda, Redis, secrets, chain RPC configuration, and an observability stack. Deploying that by hand-written YAML is error-prone and demonstrates nothing. Real platform teams solve this with golden paths: a small set of custom resources and GitOps automation that turn "I want a payment stack in this environment" into a declarative, reconciled, observable reality.
 
-Bosun is that platform in miniature: a Kubernetes operator exposing opinionated CRDs, plus the GitOps, secrets, and observability scaffolding around it. Its acceptance test is blunt: `kubectl apply -f demo/paymentstack.yaml` on a fresh cluster produces a working, observable Conduit + Tollgate environment with zero manual steps.
+Bosun is that platform in miniature: a Kubernetes operator exposing opinionated CRDs, plus the GitOps, secrets, and observability scaffolding around it. Its acceptance test is blunt: `kubectl apply -f demo/paymentstack.yaml` on a fresh cluster produces a working, observable payment-rail + Tollgate environment with zero manual steps.
 
 ## 2. Goals
 
-1. Define and reconcile a `PaymentStack` CRD that provisions a complete environment: Conduit services, Tollgate services, their datastores, topics, secrets wiring, network policies, and dashboards.
+1. Define and reconcile a `PaymentStack` CRD that provisions a complete environment: payment-rail services, Tollgate services, their datastores, topics, secrets wiring, network policies, and dashboards.
 2. Define a generic `ManagedApp` CRD (image, resources, HTTP/gRPC probes, scaling hints) used by `PaymentStack` internally — the golden path for any future service.
 3. Implement correct reconciliation: idempotent, level-triggered, status conditions per convention, finalizers for ordered teardown, exponential backoff on errors.
 4. GitOps delivery: ArgoCD app-of-apps; environments (dev/stage) as directories; image promotion via PR.
 5. Secrets: External Secrets Operator (or SOPS+age fallback) so no secret ever lands in Git; document the trade-off as an ADR.
-6. Preview environments: a `PaymentStack` per pull request on the Conduit repo, created and destroyed automatically.
+6. Preview environments: a `PaymentStack` per pull request on the payment-rail repo, created and destroyed automatically.
 7. Observability golden path: every `ManagedApp` automatically gets OTel collection, RED dashboards, and default SLO alert rules.
 
 ## 3. Non-goals (v1)
@@ -33,7 +33,7 @@ Bosun is that platform in miniature: a Kubernetes operator exposing opinionated 
 
 ## 4. Users and primary flows
 
-**Persona A — Application developer** (the Conduit/Tollgate repos): adds a 20-line `ManagedApp`/`PaymentStack` manifest, pushes a PR, gets a preview environment link and dashboards without touching Kubernetes internals.
+**Persona A — Application developer** (the payment-rail/Tollgate repos): adds a 20-line `ManagedApp`/`PaymentStack` manifest, pushes a PR, gets a preview environment link and dashboards without touching Kubernetes internals.
 
 **Persona B — Platform operator**: upgrades the operator, rotates secrets, adjusts environment defaults in one place, watches conditions/events for drift or failure.
 
@@ -44,7 +44,7 @@ Core flow: PR opened → CI builds images → preview `PaymentStack` applied →
 | ID | Requirement | Priority |
 |----|-------------|----------|
 | F1 | `ManagedApp` CRD + controller: Deployment/Service/HPA/PDB/ServiceMonitor generation, probes, resource defaults, rollout status surfaced in conditions | P0 |
-| F2 | `PaymentStack` CRD + controller: composes ManagedApps + Postgres (CloudNativePG) + Redpanda topics + Redis + config/secrets wiring for Conduit and Tollgate | P0 |
+| F2 | `PaymentStack` CRD + controller: composes ManagedApps + Postgres (CloudNativePG) + Redpanda topics + Redis + config/secrets wiring for payment-rail and Tollgate | P0 |
 | F3 | Reconciliation correctness: idempotent creates/updates via server-side apply, owner references, finalizers with ordered teardown (apps → topics → databases) | P0 |
 | F4 | Status API: `Ready/Progressing/Degraded` conditions, observedGeneration handling, Kubernetes Events for every meaningful transition | P0 |
 | F5 | GitOps: ArgoCD app-of-apps, env overlays (Kustomize), image promotion flow documented and scripted | P1 |
@@ -82,13 +82,13 @@ ADR seeds: CRD granularity (one fat CRD vs. composition), server-side apply vs. 
 | M4 | GitOps (ArgoCD app-of-apps) + secrets (ESO) | Declarative delivery discipline; minimal Go, maximal ADR writing |
 | M5 | Preview environments per PR + TTL GC | Controller-driven lifecycle, time-based reconciliation, CI integration |
 | M6 | Observability golden path (auto dashboards, SLO alerts) | Templating/generation, Prometheus rule generation, exemplars |
-| M7 | Chaos/e2e conformance suite + full-ecosystem demo (Conduit + Tollgate up via one manifest) + capstone writeup | envtest vs. kind trade-offs, failure injection, race detector on controllers |
+| M7 | Chaos/e2e conformance suite + full-ecosystem demo (payment-rail + Tollgate up via one manifest) + capstone writeup | envtest vs. kind trade-offs, failure injection, race detector on controllers |
 
 ## 9. Success metrics
 
-- Fresh kind cluster → `make demo` → working Conduit + Tollgate with dashboards in ≤ 15 minutes, no manual steps.
+- Fresh kind cluster → `make demo` → working payment-rail + Tollgate with dashboards in ≤ 15 minutes, no manual steps.
 - Chaos suite green: deletion of a *watched* owned resource converges to `Ready` within 2 minutes; the six unwatched kinds (ADR-0055) are asserted against their real contract — absent until the parent reconciles again — rather than against convergence.
-- A PR to Conduit produces a preview environment automatically; closing the PR removes it completely.
+- A PR to payment-rail produces a preview environment automatically; closing the PR removes it completely.
 - ≥ 8 ADRs, runbooks, C4 diagrams, and the mentor-generated `docs/learning/` journal; repo reads as a platform team's reference implementation.
 
 ## 10. Risks and open questions

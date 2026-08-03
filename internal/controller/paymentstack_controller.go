@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -68,10 +70,10 @@ type PaymentStackReconciler struct {
 // controller: the converging one makes at most one status write, and the
 // deleting one makes none at all (ADR-0019).
 //
-// No timed requeue is ever asked for. The Owns() watch on ManagedApp is what
-// wakes this loop when a child's status moves; the two third-party kinds have no
-// watch and, under this milestone, no operator writing a status for one to carry
-// — see SetupWithManager.
+// No timed requeue is ever asked for. The Owns() watches are what wake this loop
+// when a child's status moves — one per child kind, the two third-party ones
+// registered only where the cluster serves them, so on a cluster missing a CRD
+// that kind's changes go unnoticed until bosun restarts. See SetupWithManager.
 func (r *PaymentStackReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -582,27 +584,81 @@ func managedAppAsUnstructured(app *platformv1alpha1.ManagedApp) (*unstructured.U
 
 // SetupWithManager registers the controller with mgr.
 //
-// One Owns(), for ManagedApp alone, and that is the whole watch surface. The two
-// third-party kinds are deliberately not watched, for two independent reasons.
+// Three Owns(): the ManagedApp, and — where the cluster serves them — the CNPG
+// Cluster and the Redpanda Topic. All three are children whose status this
+// controller reads, so all three have to be able to wake it.
 //
-// The first is that a watch on them could not change any output. No CloudNativePG
-// and no Redpanda operator runs anywhere in this milestone — only their CRDs are
-// installed — so neither kind ever acquires a status, and an event carrying no
-// new information cannot move a condition derived from statuses.
+// The third-party two were once left unwatched on the argument that they never
+// acquire a status. M7b's demo installs the CloudNativePG and Redpanda operators
+// and disproved it on a live cluster: every child of PaymentStack payments
+// converged, but the Cluster payments--db went Ready 33 seconds after the last
+// ManagedApp status event, and that event was the last thing to wake this loop.
+// The stack held Ready=False, reason ChildNotReady, message "Cluster payments--db
+// is not ready", with a frozen lastTransitionTime, until `kubectl wait` gave up
+// ten minutes later. Nothing about the derivation was wrong; the reading was
+// simply never taken again.
 //
-// The second is what registering the watch would cost. Owns() on an unstructured
-// kind resolves the GVK through the RESTMapper when the manager starts, so it
-// requires that CRD to be installed *before* bosun runs. `make dev-up &&
-// make dev-install && make dev-run` installs bosun's own CRDs and nothing else,
-// and the manager would fail to start on a bare kind cluster — the third-party
-// CRDs are vendored for envtest, not applied to the dev cluster.
+// What survives from that argument is the cost of registering the watch, and it
+// is why each one is probed first. Owns() on an unstructured kind resolves the
+// GVK through the RESTMapper, so an unconditional watch would stop the manager
+// booting on a cluster where that CRD is absent — `make dev-up && make
+// dev-install && make dev-run` and hack/preview-e2e.sh install bosun's own CRDs
+// and never the vendored two. A bare cluster is a supported configuration, not a
+// broken one, so a missing kind skips its watch instead of failing the boot.
 //
-// Revisit both together, on the day a CloudNativePG or Redpanda operator is
-// actually installed alongside bosun: at that point the status exists, the CRD is
-// present, and the watch starts paying for itself.
+// The accepted limitation: the probe is a one-shot at start-up, so a CRD
+// installed after bosun is running is not watched until bosun restarts. A stack
+// on such a cluster behaves exactly as it did before this change — correct at
+// every reading, and dependent on some other child to trigger the next one.
 func (r *PaymentStackReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&platformv1alpha1.PaymentStack{}).
-		Owns(&platformv1alpha1.ManagedApp{}).
-		Complete(r)
+		Owns(&platformv1alpha1.ManagedApp{})
+
+	b, err := ownsIfServed(b, mgr.GetRESTMapper(), mgr.GetLogger(), cnpgClusterGVK)
+	if err != nil {
+		return err
+	}
+	b, err = ownsIfServed(b, mgr.GetRESTMapper(), mgr.GetLogger(), redpandaTopicGVK)
+	if err != nil {
+		return err
+	}
+
+	return b.Complete(r)
+}
+
+// ownsIfServed adds an Owns() watch on gvk to b, or reports why it could not and
+// leaves b untouched.
+//
+// It takes the RESTMapper and the logger rather than the manager they came from
+// so that the skip decision — the branch with a cluster shape behind it — can be
+// exercised against a hand-seeded mapper, with no API server and no manager.
+//
+// The two outcomes for a failed lookup are deliberately not the same. A kind the
+// cluster does not serve is a cluster in its permanent, expected configuration:
+// bosun runs on kind clusters that have neither operator installed, so this is
+// logged at Info, not Warn — a line an operator reads once at boot to know which
+// children will not wake the loop, not a degradation anyone can act on
+// (ADR-0048). Any other error means the RESTMapper could not answer at all —
+// most likely an unreachable API server — which is not a missing CRD and must not
+// be silently read as one.
+func ownsIfServed(
+	b *builder.Builder,
+	mapper meta.RESTMapper,
+	log logr.Logger,
+	gvk schema.GroupVersionKind,
+) (*builder.Builder, error) {
+	if _, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); err != nil {
+		if meta.IsNoMatchError(err) {
+			log.Info("kind is not served by this cluster: skipping the watch on it, "+
+				"so a change to one of these children will not trigger a reconcile until bosun is restarted "+
+				"with the CRD installed", "gvk", gvk.String())
+			return b, nil
+		}
+		return nil, fmt.Errorf("resolve %s through the RESTMapper: %w", gvk, err)
+	}
+
+	child := &unstructured.Unstructured{}
+	child.SetGroupVersionKind(gvk)
+	return b.Owns(child), nil
 }

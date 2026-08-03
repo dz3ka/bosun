@@ -1094,9 +1094,7 @@ func TestReconcileCreatesTheFourObservabilityObjects(t *testing.T) {
 								"expr": "(1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[1h])) > (14.4*0.005) and (1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[5m])) > (14.4*0.005)",
 								"for": "2m",
 								"labels": {
-									"severity": "page",
-									"app.kubernetes.io/name": "golden",
-									"app.kubernetes.io/managed-by": "bosun"
+									"severity": "page"
 								},
 								"annotations": {
 									"summary": "<namespace>/golden is burning its error budget fast",
@@ -1109,9 +1107,7 @@ func TestReconcileCreatesTheFourObservabilityObjects(t *testing.T) {
 								"expr": "(1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[1d])) > (3*0.005) and (1 - avg_over_time(up{namespace=\"<namespace>\", service=\"golden\"}[2h])) > (3*0.005)",
 								"for": "15m",
 								"labels": {
-									"severity": "ticket",
-									"app.kubernetes.io/name": "golden",
-									"app.kubernetes.io/managed-by": "bosun"
+									"severity": "ticket"
 								},
 								"annotations": {
 									"summary": "<namespace>/golden is burning its error budget slowly",

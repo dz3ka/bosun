@@ -91,12 +91,17 @@ const (
 	// the repository is a TTL, previewenvironment_controller.go), so a restoration
 	// during this window would not be a slow reconcile arriving late, it would be
 	// a watch nobody thinks exists.
+	//
+	// The same window bounds one positive claim, over the two stack children that
+	// *are* watched (unwatched_kinds_test.go): a delete event enqueues the owner
+	// at once, so several passes' worth of budget is the same figure read the
+	// other way round.
 	quietWindow = 10 * time.Second
 
 	// restorationTimeout is the budget for an unwatched object to be applied back
 	// into place once something has provoked a reconcile of its parent. Shorter
 	// than convergenceTimeout on purpose: nothing has to be scheduled, pulled or
-	// rolled out, so this is one reconcile pass and six API writes.
+	// rolled out, so this is one reconcile pass and four API writes.
 	restorationTimeout = 30 * time.Second
 
 	// quiescenceTimeout is the budget for a parent CR to stop being written to at
@@ -393,10 +398,12 @@ type unwatchedKind struct {
 	parent parentKind
 }
 
-// The unwatched objects whose names follow from the parent's alone. A
-// PaymentStack's Topics are deliberately absent: their names come from
-// spec.messaging.topics, so a scenario that declares topics builds its own
-// unwatchedKind for them rather than reading a fixture's spec out of this list.
+// The unwatched objects whose names follow from the parent's alone — all four
+// of them a ManagedApp's, since a PaymentStack no longer has an unwatched child:
+// SetupWithManager (paymentstack_controller.go) Owns() the CNPG Cluster and the
+// Redpanda Topic behind a RESTMapper capability probe, so both wake the stack
+// wherever their CRDs are served. unwatched_kinds_test.go carries the two of
+// them and asserts the opposite claim about them.
 //
 // The GroupVersionKinds are restated rather than imported for the reason the
 // event reasons are: internal/controller's are unexported, and what a scenario
@@ -421,11 +428,6 @@ var unwatchedKinds = []unwatchedKind{
 		gvk:    schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ConfigMap"},
 		name:   func(parent string) string { return parent + "-dashboard" },
 		parent: parentManagedApp,
-	},
-	{
-		gvk:    schema.GroupVersionKind{Group: "postgresql.cnpg.io", Version: "v1", Kind: "Cluster"},
-		name:   func(parent string) string { return parent + "--db" },
-		parent: parentPaymentStack,
 	},
 }
 

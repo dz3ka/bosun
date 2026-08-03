@@ -1,0 +1,71 @@
+# Helm values for the demo's kube-prometheus-stack install (hack/demo.sh).
+#
+# Two kinds of setting live here and they are not equally negotiable. The first
+# three are *discovery* settings, and without them the demo is silently, not
+# loudly, broken: Prometheus comes up healthy, Grafana comes up healthy, and
+# neither has ever heard of anything bosun generated. The rest are trims — the
+# demo runs on one kind node inside a 15-minute budget, so everything that does
+# not serve the story is turned off.
+#
+# Nothing here is a value a human is expected to tune. It is a fixed
+# configuration for one fixed demo, versioned with the script that applies it.
+---
+prometheus:
+  prometheusSpec:
+    # The trap this file exists for. kube-prometheus-stack's default selectors
+    # are "nil means the Helm release's own label", i.e. ServiceMonitors are
+    # discovered only when they carry `release: kps`. bosun's generated
+    # ServiceMonitor (internal/controller/managedapp_objects.go:361-386) carries
+    # `app.kubernetes.io/name` and `app.kubernetes.io/managed-by: bosun` and
+    # nothing else — it never had a release label to give, because the operator
+    # that writes it knows nothing about anyone's Helm release. Left at the
+    # default, Prometheus scrapes nothing bosun created and every panel is empty
+    # with no error anywhere to explain it.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    # Exactly the same trap, one object over: desiredPrometheusRule
+    # (managedapp_objects.go:422-478) carries the same two labels on its
+    # metadata — and only there: an alert's own `labels` map carries `severity`
+    # and nothing else, because those keys are Prometheus label names and the
+    # prometheusrulevalidate webhook rejects `app.kubernetes.io/name`. Dropping this
+    # line does not fail anything — it just means every burn-rate rule M6
+    # generates is loaded by nobody, which is a demo shipping half its
+    # observability output in a known-dead state.
+    ruleSelectorNilUsesHelmValues: false
+    # 15s rather than the 30s default, for one reason: the panels have to have
+    # visible data by the time the script finishes. Two apps at one target each
+    # makes this free.
+    scrapeInterval: 15s
+    # The demo cluster is deleted when the demo is over. Two hours of series is
+    # more than anyone will look at and keeps the TSDB in memory.
+    retention: 2h
+
+grafana:
+  sidecar:
+    dashboards:
+      # bosun writes each app's dashboard ConfigMap into the app's own
+      # namespace (bosun-demo), and the sidecar defaults to watching only
+      # Grafana's namespace (monitoring). ALL is what makes the dashboard the
+      # demo is *about* appear in Grafana at all.
+      searchNamespace: ALL
+  # kube-prometheus-stack's own ~20 cluster dashboards, off. bosun's generated
+  # dashboard is the artifact this demo exists to show; burying it in a folder
+  # tree of Kubernetes overviews works against that, and each one is a
+  # ConfigMap the sidecar has to import before Grafana is usable.
+  defaultDashboardsEnabled: false
+
+# Alertmanager is off, and the PrometheusRules still matter. Rule evaluation is
+# Prometheus's job, not Alertmanager's: the generated burn-rate rules are still
+# loaded, still evaluated, and still visible as the ALERTS series and in
+# /api/v1/rules. All that is missing is the thing that would page somebody,
+# which on a demo cluster is the one part nobody wants.
+alertmanager:
+  enabled: false
+
+# Node and cluster-state metrics, off. Every series they produce is about the
+# kind node, and nothing the demo asserts or renders reads one — bosun's
+# dashboard is built entirely from the app targets' own metrics. Turning them
+# off removes a DaemonSet, a Deployment and the bulk of the ingest.
+nodeExporter:
+  enabled: false
+kubeStateMetrics:
+  enabled: false

@@ -83,7 +83,7 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0042](0042-the-ttl-and-the-adoption-refusal-are-proven-on-a-live-cluster.md) | Preview environments are verified in two tiers, and the second one is a live kind cluster | Accepted · confirms 0035 and 0037 live |
 | [0043](0043-the-untrusted-checkout-is-never-an-ancestor-of-bosuns-module-root.md) | The untrusted checkout is never an ancestor of bosun's module root | Accepted |
 | [0044](0044-the-render-disables-go-workspace-mode.md) | The render disables Go workspace mode | Accepted · extends 0043 |
-| [0045](0045-the-map-cap-moves-to-575-lines.md) | The codebase-map cap moves to ~575 lines, and ADR-0039's mechanism is untouched | Accepted · amends 0039 in part |
+| [0045](0045-the-map-cap-moves-to-575-lines.md) | The codebase-map cap moves to ~575 lines, and ADR-0039's mechanism is untouched | Accepted · amends 0039 in part · amended in part by 0067 |
 | [0046](0046-dashboards-are-delivered-by-the-controller-as-an-owned-labelled-configmap.md) | Grafana dashboards are delivered by the controller, as an owned labelled ConfigMap | Accepted · extends 0013 |
 | [0047](0047-managedapp-status-keeps-its-shape-because-the-new-objects-carry-none.md) | `ManagedApp.status` keeps its exact shape, because the four new objects carry no status | Accepted · upholds 0008 and 0010 |
 | [0048](0048-a-missing-crd-is-success-on-both-the-apply-and-the-delete.md) | A kind the cluster does not serve is success, on the apply and on the delete alike | Accepted |
@@ -93,10 +93,18 @@ Numbering is sequential at creation (`NNNN-kebab-title.md`). Status is one of:
 | [0052](0052-no-new-managedapp-field-the-pipeline-exports-to-the-debug-exporter.md) | No new `ManagedApp` field — the collector pipeline exports to `debug` | Accepted |
 | [0053](0053-the-collector-config-lives-in-the-crs-spec-config.md) | The collector config lives in `OpenTelemetryCollector.spec.config`, not a ConfigMap | Accepted · extends 0046 |
 | [0054](0054-the-otel-half-adds-one-vendored-crd-applied-unstructured-and-unwatched.md) | The OTel half adds exactly one vendored CRD, applied unstructured and never watched | Accepted · applies 0022 and 0023 unchanged |
-| [0055](0055-an-owned-object-is-pre-read-only-if-the-controller-already-owns-it.md) | An owned object is pre-read only if the controller already `Owns()` it | Accepted · extends 0022 |
+| [0055](0055-an-owned-object-is-pre-read-only-if-the-controller-already-owns-it.md) | An owned object is pre-read only if the controller already `Owns()` it | Accepted · extends 0022 · Consequences amended by 0066 |
 | [0056](0056-a-fact-you-author-into-a-brief-is-checked-like-a-fact-you-inherit.md) | A fact you author into a brief is checked like a fact you inherit | Accepted · extends 0021 |
 | [0057](0057-the-hard-tiers-message-points-at-the-resolved-handoffs-directory.md) | The context guard's hard tier points at the resolved handoffs directory | Accepted · edits 0038's message · third decision on the hook tuned by 0033 |
 | [0058](0058-the-house-adr-length-overrides-the-kits-generic-figure.md) | The house ADR length overrides the kit's generic ≤30-line figure | Accepted |
 | [0059](0059-the-handoff-quotes-the-context-guard-firing-verbatim.md) | The handoff doc quotes the `[context-guard]` firing verbatim | Accepted · extends 0038 |
 | [0060](0060-the-chaos-suite-is-a-go-package-behind-a-build-tag.md) | The chaos suite is a Go package behind a `chaos` build tag, not a third bash script | Accepted · applies 0002 · adds a tier above 0042 |
 | [0061](0061-a-negative-assertion-settles-on-quiescence-not-readiness.md) | A negative assertion settles on quiescence, not on readiness | Accepted · constrains 0060 · reads on 0055 |
+| [0062](0062-the-demo-installs-three-operators-as-prerequisites-in-a-load-bearing-order.md) | The demo installs three operators as prerequisites, in an order the apply path depends on | Accepted · extends 0023 · reads on 0048 |
+| [0063](0063-helm-is-a-demo-only-tool-dependency-outside-the-module-graph.md) | Helm is a demo-only tool dependency, kept outside the module graph | Accepted · scopes 0003 |
+| [0064](0064-the-demo-cluster-is-the-deliverable-so-it-is-durable-read-back-from-and-rarely-deleted.md) | The demo cluster is the deliverable, so it is durable, read back from, and deleted only when unfinished | Accepted |
+| [0065](0065-an-alerts-labels-are-prometheus-label-names-so-only-severity-belongs-there.md) | An alert's `labels` are Prometheus label names, so only `severity` belongs there | Accepted · corrects 0049's generated object |
+| [0066](0066-a-third-party-child-is-watched-if-and-only-if-the-cluster-serves-its-crd.md) | A third-party child is watched if and only if the cluster serves its CRD | Accepted · amends 0055's Consequences · extends 0048 · constrains 0060 and 0061 |
+| [0067](0067-the-map-cap-moves-to-635-lines-and-the-decision-index-stays-whole.md) | The codebase-map cap moves to ~635 lines, and the Decision index stays whole | Accepted · amends 0045 in part |
+| [0068](0068-a-verifier-never-ends-its-turn-on-a-command-still-in-flight.md) | A verifier never ends its turn on a command still in flight | Accepted · extends the `verifier` agent's Do-list |
+| [0069](0069-a-carried-fact-is-re-checked-before-it-is-restated-anywhere-not-just-in-a-brief.md) | A carried fact is re-checked before it is restated anywhere, not just in a brief | Accepted · widens `/ship`'s resume-mode fact-check |

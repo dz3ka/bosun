@@ -37,6 +37,20 @@ readonly MANAGER_BIN='bin/manager-race'
 readonly PROBE_ADDR='127.0.0.1:8081'
 readonly METRICS_ADDR='127.0.0.1:8080'
 
+# The inotify instances a kind node needs, and the one host limit that turns
+# this script into a four-minute mystery when it is short. kubelet, containerd
+# and the control plane each open watches, and they all count against
+# fs.inotify.max_user_instances for the *host* uid — a rootless podman node runs
+# as the invoking user however root it looks inside. Exhaust it and
+# `kind create cluster` does not say so: it waits out its own timeout and reports
+# "kubelet is not healthy after 4m0s", which reads like a broken image.
+#
+# 80 comes off the run that hit it: a running bosun-demo control plane held ~73
+# instances and this script died twice at 119 of a 128 cap. Same bargain as
+# hack/demo.sh's MemAvailable check — a host property no cluster config can fix,
+# so it is read up front and failed on with the number.
+readonly REQUIRED_INOTIFY_INSTANCES=80
+
 # The five third-party schemas the scenarios write objects against. Applied one
 # file at a time and deliberately never through config/crd/kustomization.yaml
 # (ADR-0023): that overlay is what `make dev-install` applies, and a developer
@@ -132,6 +146,26 @@ for address in "${PROBE_ADDR}" "${METRICS_ADDR}"; do
     fail "something is already listening on ${address} — a stale manager? (see ss -ltnp)"
   fi
 done
+
+# The kernel exposes the cap but not the usage, so the instances in flight are
+# counted the only way there is: every fd in /proc that points at an inotify
+# anon_inode. That is a floor rather than a total — processes this user cannot
+# read are missed — so the gate below is best-effort in the permissive
+# direction: an undercount of what is in use overestimates what is free, and the
+# check therefore refuses *less* often than a true count would. It catches the
+# common case, which is this user's own leftover kind cluster holding ~73
+# instances; it cannot promise that a run it let through will not hit the cap.
+[[ -r /proc/sys/fs/inotify/max_user_instances ]] ||
+  fail 'cannot read /proc/sys/fs/inotify/max_user_instances'
+inotify_max="$(< /proc/sys/fs/inotify/max_user_instances)"
+# `|| true` because find exits 1 when *any* path was unreadable, which is the
+# normal case here — other users' processes — and under `set -o pipefail` that
+# status would abort this script with no message at all.
+inotify_used="$(find /proc/*/fd -lname 'anon_inode:inotify' 2>/dev/null | wc -l || true)"
+echo "inotify instances: ${inotify_used} of ${inotify_max} in use (a kind node needs about ${REQUIRED_INOTIFY_INSTANCES} free)"
+if ((inotify_max - inotify_used < REQUIRED_INOTIFY_INSTANCES)); then
+  fail "only $((inotify_max - inotify_used)) inotify instances free of ${inotify_max} — kind's control plane would fail its health check without saying why. Free some (a leftover kind cluster holds ~73: kind get clusters) or raise the cap: sudo sysctl -w fs.inotify.max_user_instances=512, persisted in /etc/sysctl.d/"
+fi
 
 step "creating the kind cluster ${CLUSTER}"
 # --wait turns a control plane that never comes up into a failure here rather

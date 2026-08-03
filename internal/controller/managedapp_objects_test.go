@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/common/model"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -950,23 +951,28 @@ func TestDesiredPrometheusRuleAlertsAreVerbatim(t *testing.T) {
 		t.Fatalf("spec.groups[0].rules = %v, want exactly two rules", group["rules"])
 	}
 
+	// wantLabels is the whole label map rather than the severity alone: these keys
+	// are Prometheus label names, not Kubernetes ones, and a key re-added here
+	// gets the object rejected by the admission webhook on a real cluster (see
+	// desiredPrometheusRule's doc comment). A field-by-field check would pass
+	// while an extra key rode along; a whole-map comparison fails.
 	tests := []struct {
-		alert        string
-		wantExpr     string
-		wantFor      string
-		wantSeverity string
+		alert      string
+		wantExpr   string
+		wantFor    string
+		wantLabels map[string]any
 	}{
 		{
-			alert:        "BosunManagedAppErrorBudgetFastBurn",
-			wantExpr:     `(1 - avg_over_time(up{namespace="default", service="checkout"}[1h])) > (14.4*0.005) and (1 - avg_over_time(up{namespace="default", service="checkout"}[5m])) > (14.4*0.005)`,
-			wantFor:      "2m",
-			wantSeverity: "page",
+			alert:      "BosunManagedAppErrorBudgetFastBurn",
+			wantExpr:   `(1 - avg_over_time(up{namespace="default", service="checkout"}[1h])) > (14.4*0.005) and (1 - avg_over_time(up{namespace="default", service="checkout"}[5m])) > (14.4*0.005)`,
+			wantFor:    "2m",
+			wantLabels: map[string]any{"severity": "page"},
 		},
 		{
-			alert:        "BosunManagedAppErrorBudgetSlowBurn",
-			wantExpr:     `(1 - avg_over_time(up{namespace="default", service="checkout"}[1d])) > (3*0.005) and (1 - avg_over_time(up{namespace="default", service="checkout"}[2h])) > (3*0.005)`,
-			wantFor:      "15m",
-			wantSeverity: "ticket",
+			alert:      "BosunManagedAppErrorBudgetSlowBurn",
+			wantExpr:   `(1 - avg_over_time(up{namespace="default", service="checkout"}[1d])) > (3*0.005) and (1 - avg_over_time(up{namespace="default", service="checkout"}[2h])) > (3*0.005)`,
+			wantFor:    "15m",
+			wantLabels: map[string]any{"severity": "ticket"},
 		},
 	}
 
@@ -988,14 +994,8 @@ func TestDesiredPrometheusRuleAlertsAreVerbatim(t *testing.T) {
 		if !ok {
 			t.Fatalf("rules[%d].labels is a %T, want an object", i, ruleEntry["labels"])
 		}
-		if got := labels["severity"]; got != tc.wantSeverity {
-			t.Errorf("rules[%d].labels.severity = %v, want %q", i, got, tc.wantSeverity)
-		}
-		if got := labels["app.kubernetes.io/name"]; got != app.Name {
-			t.Errorf("rules[%d].labels[app.kubernetes.io/name] = %v, want %q", i, got, app.Name)
-		}
-		if got := labels["app.kubernetes.io/managed-by"]; got != managedByLabelValue {
-			t.Errorf("rules[%d].labels[app.kubernetes.io/managed-by] = %v, want %q", i, got, managedByLabelValue)
+		if !reflect.DeepEqual(labels, tc.wantLabels) {
+			t.Errorf("rules[%d].labels = %v, want %v", i, labels, tc.wantLabels)
 		}
 		annotations, ok := ruleEntry["annotations"].(map[string]any)
 		if !ok {
@@ -1024,6 +1024,69 @@ func TestDesiredPrometheusRuleAlertsAreVerbatim(t *testing.T) {
 	}
 	if got, ok := owner["blockOwnerDeletion"].(bool); !ok || !got {
 		t.Errorf("ownerReferences[0].blockOwnerDeletion = %v, want true", owner["blockOwnerDeletion"])
+	}
+}
+
+// A rule's labels are merged into the label set of the time series the alert
+// fires with, so their keys are Prometheus label names, not Kubernetes label
+// keys — and prometheus-operator's prometheusrulevalidate admission webhook
+// enforces exactly that on the real cluster hack/demo.sh stands up, rejecting
+// the whole PrometheusRule when one key is illegal. envtest cannot catch this:
+// the vendored CRD under config/crd/vendor/ carries no webhook, so the object
+// stores happily there and fails only in front of a human.
+//
+// LegacyValidation is named explicitly and is the whole point of the test.
+// prometheus/common's package default is NameValidationScheme = UTF8Validation
+// (model/metric.go), under which `app.kubernetes.io/name` is a *valid* label
+// name and model.LabelName(k).IsValid() — the obvious call — would pass
+// everything and assert nothing. LegacyValidation is the [a-zA-Z_][a-zA-Z0-9_]*
+// rule the deployed webhook applies. The global scheme is deliberately not
+// mutated: that would change validation for every other test in the package.
+//
+// The walk is generic rather than a lookup of the two alerts by name so that a
+// third alert added to desiredPrometheusRule later is covered without anyone
+// remembering to edit this test.
+func TestDesiredPrometheusRuleLabelNamesArePrometheusLegal(t *testing.T) {
+	rule := desiredPrometheusRule(sampleAppWithUID())
+
+	groups, found, err := unstructured.NestedSlice(rule.Object, "spec", "groups")
+	if !found || err != nil || len(groups) == 0 {
+		t.Fatalf("spec.groups = %v (found=%v, err=%v), want at least one group", groups, found, err)
+	}
+
+	checked := 0
+	for g, rawGroup := range groups {
+		group, ok := rawGroup.(map[string]any)
+		if !ok {
+			t.Fatalf("spec.groups[%d] is a %T, want an object", g, rawGroup)
+		}
+		rules, ok := group["rules"].([]any)
+		if !ok || len(rules) == 0 {
+			t.Fatalf("spec.groups[%d].rules = %v, want at least one rule", g, group["rules"])
+		}
+		for r, rawRule := range rules {
+			ruleEntry, ok := rawRule.(map[string]any)
+			if !ok {
+				t.Fatalf("spec.groups[%d].rules[%d] is a %T, want an object", g, r, rawRule)
+			}
+			labels, ok := ruleEntry["labels"].(map[string]any)
+			if !ok {
+				t.Fatalf("spec.groups[%d].rules[%d].labels is a %T, want an object", g, r, ruleEntry["labels"])
+			}
+			for key := range labels {
+				checked++
+				if !model.LegacyValidation.IsValidLabelName(key) {
+					t.Errorf("spec.groups[%d].rules[%d].labels has key %q, want a legal Prometheus label name ([a-zA-Z_][a-zA-Z0-9_]*): the admission webhook rejects the whole PrometheusRule",
+						g, r, key)
+				}
+			}
+		}
+	}
+
+	// Without this the test would pass on a builder that emitted no labels at
+	// all — an empty walk reports success just as loudly as a clean one.
+	if checked == 0 {
+		t.Error("no rule labels were checked, want at least one: the walk found nothing to validate")
 	}
 }
 

@@ -1,0 +1,90 @@
+# The Redpanda cluster the demo's PaymentStack points its topics at.
+#
+# Why this file exists at all: a PaymentStack's `spec.messaging.clusterRef`
+# names a cluster, it does not create one. desiredTopic
+# (internal/controller/paymentstack_objects.go:288-295) writes
+# `spec.cluster.clusterRef.name` into every Topic it generates, and the Redpanda
+# operator resolves that reference against a Redpanda object that must already
+# exist. bosun deliberately owns neither the cluster nor the operator (ADR-0023),
+# so the demo brings its own — applied before the stack, because applyChild
+# (paymentstack_controller.go:412-421) has no missing-CRD tolerance and a Topic
+# pointing at nothing never reports Ready.
+#
+# The name is `payments-broker` and not `payments`, which is the one thing here
+# worth reading twice. The demo stack is named `payments`, and childName derives
+# every child of it as `payments--<something>`; a broker also called `payments`
+# would sit in the same namespace one hyphen away from `payments--db`, reading
+# like a child of the stack when it is the stack's dependency.
+#
+# The trims below are all about one kind node. The chart's defaults are a
+# three-broker cluster with 2.5Gi and a PersistentVolume each — a production
+# shape on a laptop, and the single largest thing that could push this demo past
+# its 15-minute budget.
+---
+apiVersion: cluster.redpanda.com/v1alpha2
+kind: Redpanda
+metadata:
+  name: payments-broker
+  namespace: bosun-demo
+spec:
+  # spec.clusterSpec is the Redpanda Helm chart's values, embedded: the operator
+  # renders the chart from what is written here, so these field paths are the
+  # chart's, not the CRD author's.
+  clusterSpec:
+    statefulset:
+      # One broker. The topics the demo creates have replicationFactor 1
+      # (the PaymentStack default), so a quorum of three buys the demo nothing
+      # but three times the memory and three pods to wait on.
+      replicas: 1
+    resources:
+      cpu:
+        # Redpanda is thread-per-core and sizes its reactor from this number,
+        # so it must be a whole core. One is the floor: below it the chart
+        # switches on `overprovisioned` and the broker still starts, but the
+        # demo has no reason to go there.
+        cores: 1
+      memory:
+        container:
+          # The container limit, from which Redpanda derives its own heap after
+          # reserving headroom for the rest of the process. Under the chart's
+          # 2.5Gi default because the same node is also running Prometheus,
+          # Grafana, a Postgres cluster and two apps — but not far under, and
+          # 1Gi was measured to be too far: seastar refuses to start below its
+          # own floor and the broker crash-loops with `insufficient physical
+          # memory: needed 858783744 available 792723456`, having been handed
+          # `--memory=819M --reserve-memory=202M` out of the 1Gi cgroup.
+          max: 2Gi
+    tuning:
+      # The host tuners, off — and this one is a hard requirement of running on
+      # kind rather than a trim. Enabled (the chart's default) the operator
+      # prepends a `tuning` init container that runs `rpk redpanda tune`, which
+      # wants to write host sysctls, a real block device and a systemd socket.
+      # In a kind node it fails on all three (`directory '' does not exists`,
+      # `dial unix /run/systemd/private: no such file`) and the broker never
+      # gets past Init:CrashLoopBackOff. These three flags are what the chart
+      # keys the init container off; there is no single `enabled`.
+      tune_aio_events: false
+      tune_ballast_file: false
+      tune_clocksource: false
+    tls:
+      # Off, and not a shortcut. The chart's default is TLS on every listener,
+      # with the certificates issued by cert-manager Issuers it expects somebody
+      # else to have installed: without cert-manager the broker pod sits in
+      # Init forever, its kubelet reporting `secret "payments-broker-default-cert"
+      # not found` and the Redpanda CR reporting only "No pods are ready".
+      # Installing cert-manager to serve TLS between a broker and an operator
+      # on the same node of a throwaway cluster is a fourth chart and several
+      # minutes for a property this demo makes no claim about.
+      enabled: false
+    console:
+      # The Redpanda web console, off. It is a second Deployment and a second
+      # image pull, and the demo's UI is Grafana — nothing here is looked at
+      # through Redpanda's own console.
+      enabled: false
+    storage:
+      persistentVolume:
+        # emptyDir instead of a PVC. The cluster lives as long as the demo does
+        # and its topics carry no data anyone will read twice, so durable
+        # storage would only add a provisioner to wait on and a volume to leak
+        # if the cluster is deleted the wrong way.
+        enabled: false

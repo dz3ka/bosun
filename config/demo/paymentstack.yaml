@@ -1,0 +1,61 @@
+# The stack the demo exists to show: two applications, the PostgreSQL cluster
+# they share and the two topics they publish to, declared once and reconciled
+# into everything underneath (PRD F9).
+#
+# Nothing here is a shape a reader should copy for production. Every number is
+# the smallest one that still proves the composition on a single kind node:
+# one database instance rather than the sample's two, one partition per topic,
+# one replica per app. The claim the demo makes is that the stack converges and
+# is observable, not that it is sized for traffic.
+#
+# It is applied last, after all three operators and the Redpanda cluster exist,
+# and that order is load-bearing rather than tidy: applyChild
+# (internal/controller/paymentstack_controller.go:412-421) has no
+# meta.IsNoMatchError tolerance, so a stack applied against a cluster still
+# missing one of these CRDs reports ReconcileFailed and stays there.
+---
+apiVersion: platform.bosun.dev/v1alpha1
+kind: PaymentStack
+metadata:
+  name: payments
+  namespace: bosun-demo
+spec:
+  apps:
+    - name: payment-rail-api
+      # node-exporter, and it is forced rather than chosen: ManagedAppSpec
+      # carries only image, replicas and port — no args, env or command — so the
+      # only images that work here are ones serving Prometheus exposition on
+      # their default port with no configuration at all. The samples'
+      # nginx:1.27-alpine does not: /metrics 404s, so `up` reads 0 and every
+      # generated panel and both burn-rate alerts render as a total outage.
+      image: prom/node-exporter:v1.9.1
+      # Mandatory, not decorative. The field defaults to 8080 and node-exporter
+      # listens on 9100, so omitting it would point the Deployment's
+      # containerPort, the Service and the generated ServiceMonitor at a port
+      # nothing serves.
+      port: 9100
+      replicas: 1
+    - name: tollgate-gateway
+      image: prom/node-exporter:v1.9.1
+      port: 9100
+      replicas: 1
+  database:
+    # One instance, against the sample's two. A second CloudNativePG instance is
+    # a second initdb, a second PVC and a second image pull on the same node
+    # that is already running Prometheus, Grafana and a Redpanda broker — and
+    # replication is not a property this demo asserts.
+    instances: 1
+    storageSize: 1Gi
+  messaging:
+    # The Redpanda cluster from config/demo/redpanda-cluster.yaml, which is a
+    # dependency of this stack rather than a child of it. Named payments-broker
+    # and not payments precisely because childName derives this stack's own
+    # children as payments--<something>.
+    clusterRef: payments-broker
+    topics:
+      # Single-partition, single-replica: one broker cannot satisfy more, and
+      # the topics carry no data anyone reads back.
+      - name: payment.authorized
+        partitions: 1
+      - name: payment.settled
+        partitions: 1

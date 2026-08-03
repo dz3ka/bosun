@@ -389,10 +389,12 @@ func desiredServiceMonitor(app *platformv1alpha1.ManagedApp) *unstructured.Unstr
 // panel in this milestone is built from: whether Prometheus considers this
 // ManagedApp's target up.
 //
-// unverified: the (namespace, service) label pair on the generated `up`
-// series depends on prometheus-operator's endpoints-role relabeling of the
-// ServiceMonitor above, which nothing in this milestone runs a real
-// Prometheus to execute and confirm.
+// verified: the (namespace, service) label pair on the generated `up` series
+// depends on prometheus-operator's endpoints-role relabeling of the
+// ServiceMonitor above. `make demo` runs a real Prometheus against a real
+// cluster and confirms it — the series comes back carrying
+// namespace="bosun-demo" and service="payments--payment-rail-api", alongside
+// job=<app> and endpoint="9100".
 func upSeriesQuery(app *platformv1alpha1.ManagedApp) string {
 	return fmt.Sprintf(`up{namespace=%q, service=%q}`, app.Namespace, app.Name)
 }
@@ -404,6 +406,21 @@ func upSeriesQuery(app *platformv1alpha1.ManagedApp) string {
 // windows per alert rather than one is what tells a real incident (both
 // windows agree) from a brief blip the long window would otherwise still be
 // dragging an alert through.
+//
+// The rule: a rule's `labels` keys are *Prometheus* label names, matching
+// [a-zA-Z_][a-zA-Z0-9_]*, and never Kubernetes label keys — those two namespaces
+// look alike and are not. prometheus-operator enforces this on write through its
+// prometheusrulevalidate.monitoring.coreos.com admission webhook, which rejects
+// `app.kubernetes.io/name` with `invalid label name`; a live-cluster run of
+// hack/demo.sh found it doing exactly that, leaving every ManagedApp permanently
+// Ready=False/ReconcileFailed because one of its six owned objects could not be
+// applied. envtest never saw it: the vendored CRD under config/crd/vendor/
+// carries the schema and no webhook, so the illegal document stored cleanly.
+// Only `severity` belongs here. Identity comes from `alertname` plus the
+// series' own `namespace` and `service` labels, which upSeriesQuery already
+// pins — so nothing is lost by dropping the Kubernetes keys. The *metadata*
+// labels below are ordinary Kubernetes labels on an ordinary Kubernetes object
+// and stay.
 func desiredPrometheusRule(app *platformv1alpha1.ManagedApp) *unstructured.Unstructured {
 	series := upSeriesQuery(app)
 	runbookURL := "https://github.com/dz3ka/bosun/blob/main/README.md#slo-burn-rate-alerts"
@@ -434,9 +451,7 @@ func desiredPrometheusRule(app *platformv1alpha1.ManagedApp) *unstructured.Unstr
 							"expr":  fastBurnExpr,
 							"for":   "2m",
 							"labels": map[string]any{
-								"severity":                     "page",
-								"app.kubernetes.io/name":       app.Name,
-								"app.kubernetes.io/managed-by": managedByLabelValue,
+								"severity": "page",
 							},
 							"annotations": map[string]any{
 								"summary":     fmt.Sprintf("%s/%s is burning its error budget fast", app.Namespace, app.Name),
@@ -449,9 +464,7 @@ func desiredPrometheusRule(app *platformv1alpha1.ManagedApp) *unstructured.Unstr
 							"expr":  slowBurnExpr,
 							"for":   "15m",
 							"labels": map[string]any{
-								"severity":                     "ticket",
-								"app.kubernetes.io/name":       app.Name,
-								"app.kubernetes.io/managed-by": managedByLabelValue,
+								"severity": "ticket",
 							},
 							"annotations": map[string]any{
 								"summary":     fmt.Sprintf("%s/%s is burning its error budget slowly", app.Namespace, app.Name),
