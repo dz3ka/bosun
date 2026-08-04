@@ -57,7 +57,7 @@ Core flow: PR opened → CI builds images → preview `PaymentStack` applied →
 
 ## 6. Non-functional requirements
 
-- **Reconcile discipline**: no imperative one-shot logic; controllers must converge from any observed state; chaos test deletes owned resources and asserts convergence < 2 min for the *watched* ones, and the documented contract (deleted until the parent is next reconciled, ADR-0055) for the six kinds nothing watches.
+- **Reconcile discipline**: no imperative one-shot logic; controllers must converge from any observed state; chaos test deletes owned resources and asserts convergence < 2 min for the *watched* ones, and the documented contract (deleted until the parent is next reconciled, ADR-0055) for the four kinds nothing watches (ADR-0066 moved the CNPG `Cluster` and the Redpanda `Topic` off that list).
 - **Performance**: reconcile loop p99 < 500 ms without external waits; work-queue metrics exported; no hot-looping (verified via controller-runtime metrics in CI e2e).
 - **Upgrade safety**: CRD versioning strategy documented (v1alpha1 → v1beta1 path with conversion webhook stub); operator upgrades must not orphan resources.
 - **Security posture**: least-privilege RBAC per controller, NetworkPolicies default-deny between stacks, signed images (cosign) in the promotion pipeline — each with a short ADR.
@@ -87,7 +87,7 @@ ADR seeds: CRD granularity (one fat CRD vs. composition), server-side apply vs. 
 ## 9. Success metrics
 
 - Fresh kind cluster → `make demo` → working payment-rail + Tollgate with dashboards in ≤ 15 minutes, no manual steps.
-- Chaos suite green: deletion of a *watched* owned resource converges to `Ready` within 2 minutes; the six unwatched kinds (ADR-0055) are asserted against their real contract — absent until the parent reconciles again — rather than against convergence.
+- Chaos suite green: deletion of a *watched* owned resource converges to `Ready` within 2 minutes; the four unwatched kinds (ADR-0055; ADR-0066 moved the CNPG `Cluster` and the Redpanda `Topic` off that list) are asserted against their real contract — absent until the parent reconciles again — rather than against convergence.
 - A PR to payment-rail produces a preview environment automatically; closing the PR removes it completely.
 - ≥ 8 ADRs, runbooks, C4 diagrams, and the mentor-generated `docs/learning/` journal; repo reads as a platform team's reference implementation.
 
