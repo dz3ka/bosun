@@ -532,6 +532,21 @@ make manifests  # regenerate the CRD YAML from the API types
 than something a local build silently repairs. There are 18 targets and no `help`
 target — read the Makefile, it is short and each target carries a comment.
 
+**`make lint` is only trustworthy on a cold cache.** golangci-lint caches
+results per file, and a cached entry survives a linter *set* changing — so a
+warm local cache reports `0 issues` on code that CI, which always starts cold,
+fails. That is not hypothetical: the `lint` job was red on every push to `main`
+from M0 to M7c — twelve pushes — on a `staticcheck SA1019` deprecation that no
+local run ever showed. Before believing a green lint locally:
+
+```bash
+go tool golangci-lint cache clean && go tool golangci-lint run
+```
+
+The deprecation itself is fixed
+([ADR-0072](docs/adr/0072-a-deprecation-is-migrated-not-suppressed-and-this-one-swaps-the-interface.md));
+the cache behaviour is not a bug and will hide the next one the same way.
+
 ## GitOps delivery
 
 `config/gitops/` is what each environment runs, held in git. It is three layers:
