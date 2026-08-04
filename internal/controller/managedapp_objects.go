@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -34,6 +35,78 @@ const (
 	reasonRolloutInProgress = "RolloutInProgress"
 	reasonReconcileFailed   = "ReconcileFailed"
 )
+
+// Actions for the events all three controllers emit. An action is what the new
+// events API (k8s.io/client-go/tools/events) adds over the deprecated
+// record.EventRecorder, and it is not optional: the API server validates
+// events.k8s.io/v1 strictly and rejects an empty one, so every emission site
+// has to name something.
+//
+// They name the *exit* the pass took rather than the operation it performed,
+// which is the one thing a reason does not already say: "Deleted" is emitted
+// by a teardown and by the orphan reap, and "ReconcileFailed" by every exit
+// there is. Filtering on the action is therefore how a reader asks "what was
+// this object doing", and the three values are the three exits the reconcilers
+// have — the converging one, the deleting one, and PreviewEnvironment's expiry.
+//
+// Nothing else about the stream moved when the action arrived: the reason, the
+// event type, the regarding object and the message are byte-identical at all
+// twenty sites, because ADR-0017 makes them a contract.
+const (
+	actionConverging  = "Converging"
+	actionTearingDown = "TearingDown"
+	actionExpiring    = "Expiring"
+)
+
+// The API server's ceiling on an event's note, and the marker that says a note
+// hit it.
+//
+// The limit is the kube-apiserver's own maxMessageLength, enforced in
+// legacyValidateEvent (k8s.io/kubernetes, pkg/apis/core/validation/events.go)
+// on `len(event.Message)` — Go's len, so bytes and not runes. It only became
+// reachable when the controllers moved to events.k8s.io/v1: that validator
+// takes its strict branch only for an event carrying a non-zero EventTime,
+// which the deprecated record.EventRecorder never set and every event from
+// k8s.io/client-go/tools/events does. An over-long note is not an error the
+// caller sees: Eventf hands the event to the broadcaster's goroutine, and a 422
+// there is a *errors.StatusError, which recordEvent classifies as malformed
+// rather than transient. The event is abandoned on the first attempt, logged as
+// "Server rejected event (will not retry!)" against the manager's logger — the
+// twelve-try jittered loop that logs "Unable to write event (retry limit
+// exceeded!)" is for transport failures and never runs for an over-long note.
+// The drop is therefore silent to the reconciler and to every test, but not to
+// the manager's stderr, so the note has to fit before it is handed over.
+const (
+	maxEventNoteBytes = 1024
+
+	// Visible in `kubectl describe`, and counted inside the budget rather than
+	// added on top of it, so the marker can never be what pushes a note over.
+	eventNoteTruncationMarker = " …(truncated)"
+)
+
+// truncateEventNote cuts note down to something the API server will store,
+// leaving a note that already fits byte-identical: the messages are an
+// observable contract (ADR-0017), asserted verbatim by the envtest suites and
+// by hack/preview-e2e.sh, so the common path must not be rewritten at all.
+//
+// A note that does not fit is cut on a rune boundary and marked. The event is
+// the lossy channel here and only the lossy one — every caller still returns
+// and logs the full error, so nothing that gets shortened here is lost.
+func truncateEventNote(note string) string {
+	if len(note) <= maxEventNoteBytes {
+		return note
+	}
+
+	// The cut is the last rune boundary at or before the budget. note is longer
+	// than maxEventNoteBytes and therefore longer than budget, so the index is
+	// always in range, and the loop walks back at most three bytes: a UTF-8
+	// sequence is four bytes at most, and only its first byte is a rune start.
+	cut := maxEventNoteBytes - len(eventNoteTruncationMarker)
+	for cut > 0 && !utf8.RuneStart(note[cut]) {
+		cut--
+	}
+	return note[:cut] + eventNoteTruncationMarker
+}
 
 const (
 	// The CRD defaults both of these server-side, so a ManagedApp read from the

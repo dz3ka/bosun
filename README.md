@@ -984,9 +984,12 @@ Makefile        build / codegen / test / lint / dev-cluster targets
 go.mod          module + pinned tool directives (controller-gen, golangci-lint, setup-envtest)
 PROJECT         kubebuilder project metadata; retained so `kubebuilder create api` still works
 api/
-  v1alpha1/     ManagedApp types, scheme, generated deepcopy, tests
+  v1alpha1/     ManagedApp, PaymentStack and PreviewEnvironment types, scheme, generated deepcopy, tests
 cmd/
   main.go       manager entrypoint (kubebuilder's enforced path for the main binary)
+  preview-manifest/
+                the second binary: the command half of internal/preview, flags in and one
+                YAML document on stdout for `kubectl apply -f -`; opens no kubeconfig
 config/
   crd/bases/    generated CRD manifest
   crd/          kustomize overlay applied by `make dev-install`
@@ -995,9 +998,16 @@ config/
   samples/      example ManagedApp custom resource
   demo/         the PaymentStack, Redpanda cluster and Helm values `make demo` applies
 internal/
-  controller/   ManagedApp reconciler, owned-object builders, condition derivation
+  controller/   the ManagedApp, PaymentStack and PreviewEnvironment reconcilers in one
+                package, owned-object builders, condition derivation
+  preview/      the PreviewEnvironment renderer: a PaymentStack manifest as the template,
+                a pull request's identity stamped onto it, YAML back — cluster-free
   chaos/        the conformance suite; every file is a _test.go behind `//go:build chaos`
-hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh + preview-e2e.sh + chaos-e2e.sh + demo.sh (not)
+hack/           gitops-render.sh + promote-image.sh (cluster-free), preview-up.sh +
+                preview-e2e.sh + chaos-e2e.sh + demo.sh (each needs a live cluster:
+                preview-up.sh applies to one you already have, preview-e2e.sh and
+                chaos-e2e.sh delete the kind cluster they create, demo.sh leaves its
+                cluster running because the cluster is the deliverable)
 docs/
   adr/          architecture decision records
   learning/     per-milestone Go/Kubernetes lessons
@@ -1029,7 +1039,7 @@ Milestone titles from PRD §8. Each milestone is one `/ship` cycle.
 | **M6** ✅ | Observability golden path (auto dashboards, SLO burn-rate alerts) |
 | **M7a** ✅ | Chaos conformance suite: the manager killed, restarted and raced against a real kind cluster |
 | **M7b** ✅ | Full-ecosystem demo: one command brings an observable `PaymentStack` up on a fresh cluster |
-| **M7c** — in flight | Capstone writeup: C4 diagrams, PRD §9 verdicts, and what the twelve cycles add up to |
+| **M7c** ✅ | Capstone writeup: C4 diagrams, PRD §9 verdicts, and what the twelve cycles add up to |
 
 ## Capstone — what M0 through M7b add up to
 
@@ -1052,7 +1062,7 @@ anybody
 | Fresh kind cluster → `make demo` → working, observable stack in ≤ 15 minutes, no manual steps | **Met** | Measured at 4m22s–4m30s against a ceiling `hack/demo.sh` asserts at **900 s** and fails past. The run installs three operators, applies `config/demo/paymentstack.yaml`, then asserts `Ready=True` on the stack, Prometheus answering `up == 1` for both apps with the generated rule groups loaded, and Grafana serving each dashboard by the uid the controller wrote — see Demo, above. |
 | Chaos suite green: a deleted *watched* owned resource converges to `Ready` within 2 minutes | **Met, with the exception written down as a test** | Eleven scenarios on a kind cluster of their own, manager built under the race detector: watched children back in **~1–2 s** against a 120 s budget, child custom resources in **1–2 s** against 180 s, and no `DATA RACE` in any of the seven manager logs. The four kinds nothing watches are asserted against their real contract instead of against convergence — still absent through a 10 s quiet window, back within 30 s once the parent is touched ([ADR-0055](docs/adr/0055-an-owned-object-is-pre-read-only-if-the-controller-already-owns-it.md)). |
 | A PR to payment-rail produces a preview environment automatically; closing the PR removes it completely | **Partially met — and both halves fall short** | No repository is wired to this operator: `payment-rail` exists in this tree only as an app name in `config/demo/paymentstack.yaml`, and `.github/workflows/preview-environment.yml` has never been called by a caller repository. Teardown is TTL-only — closing or merging the pull request deletes nothing, the deadline does. What *is* proven is the mechanism, generically: `make preview-e2e` runs a one-minute TTL out on a real cluster and watches the environment and its child stack delete themselves. |
-| ≥ 8 ADRs, runbooks, C4 diagrams and a `docs/learning/` journal; repo reads as a platform team's reference implementation | **Met** | **69** ADRs in `docs/adr/`, **12** milestone lessons plus an `INDEX.md` in `docs/learning/`, the three C4 diagrams in Architecture at a glance, and three runbooks: the app-of-apps acceptance and the secret rotation, both labelled DOCUMENTED, NOT RUN, plus the burn-rate section that is the `runbook_url` both alert rules point at. |
+| ≥ 8 ADRs, runbooks, C4 diagrams and a `docs/learning/` journal; repo reads as a platform team's reference implementation | **Met** | **75** ADRs in `docs/adr/`, **13** milestone lessons plus an `INDEX.md` in `docs/learning/`, the three C4 diagrams in Architecture at a glance, and three runbooks: the app-of-apps acceptance and the secret rotation, both labelled DOCUMENTED, NOT RUN, plus the burn-rate section that is the `runbook_url` both alert rules point at. |
 
 The preview row is the one to read twice: it is the metric this repository did
 not close. The reusable workflow, `cmd/preview-manifest`, `hack/preview-up.sh`
@@ -1112,6 +1122,21 @@ why a `PaymentStack` does not.
   operator creating NetworkPolicies and PRD §6 asks for them default-deny
   between stacks; the tree contains none. The mesh and the Backstage-style
   portal are PRD §3 non-goals.
+- **No HPA and no PDB.** PRD F1 asks the `ManagedApp` controller to generate
+  them beside the Deployment, Service and `ServiceMonitor`; it generates the
+  three it was asked for and neither of these. An HPA appears in this tree only
+  as a *foreign* writer of `spec.replicas` that server-side apply concedes to
+  ([ADR-0013](docs/adr/0013-server-side-apply-with-an-exclusive-service-port-claim.md)) —
+  something bosun avoids fighting, never something it creates.
+- **A `PaymentStack` composes no Redis.** PRD F2 lists it beside Postgres and
+  the topics. M3b cut it deliberately and wrote down why — no operator chosen,
+  no consumer, no signal to derive its readiness from
+  ([ADR-0024](docs/adr/0024-flat-app-list-with-deterministic-child-names.md)) —
+  and no milestone since has re-opened it.
+- **No Terraform.** PRD F10 asks for a bootstrap module for the managed cluster
+  and its Argo CD install; there is no `.tf` file anywhere in the tree. Every
+  cluster this repository has ever run against is a kind cluster a `hack/`
+  script created.
 - **Four owned kinds are watched by nothing,** and one deleted out of band stays
   deleted indefinitely — not slowly, indefinitely.
 - **A `PaymentStack` never reaches `Ready` under `make preview-e2e` or
@@ -1120,6 +1145,20 @@ why a `PaymentStack` does not.
 - **The demo's two "services" are `prom/node-exporter:v1.9.1` stand-ins,** not
   payment-rail and Tollgate: `ManagedAppSpec` carries no `args`, `env` or
   `command`, so only an image serving exposition on its default port is scrapable.
+- **The performance NFR is exported and never measured.** PRD §6 asks for a
+  reconcile-loop p99 under 500 ms and work-queue metrics, *verified via
+  controller-runtime metrics in CI e2e*. controller-runtime serves those series
+  on `127.0.0.1:8080` and Quickstart tells a human to curl them, which is the
+  whole of it: no job scrapes that endpoint, no test asserts a latency or a
+  queue depth, and no p99 has been measured here. The only wall clock this
+  repository asserts is the demo's 900-second ceiling.
+- **Nothing is signed and there is no `v1beta1`.** PRD §6 asks for cosign in the
+  promotion pipeline; `hack/promote-image.sh` rewrites a tag in an overlay and
+  signs nothing, and `cosign` appears nowhere in this tree but the PRD. The same
+  section's upgrade-safety requirement is equally untouched: `api/v1alpha1/` is
+  the only version, there is no conversion-webhook stub — `config/crd/` says so
+  in a comment rather than shipping one — and no v1alpha1 → v1beta1 path is
+  written down anywhere.
 
 ### What a next milestone would take on, in order
 

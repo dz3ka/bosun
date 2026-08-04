@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/prometheus/common/model"
 	appsv1 "k8s.io/api/apps/v1"
@@ -1295,5 +1296,94 @@ func TestRenderDashboardPatchesTemplateVariablesByName(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("rendered dashboard has no templating variable named %q", name)
 		}
+	}
+}
+
+// The API server drops an event whose note exceeds its limit, and it drops it
+// silently: the broadcaster retries the create twelve times and gives up on its
+// own goroutine, so the reconciler never learns. Every property below is
+// therefore about what leaves this function, not about what the caller does
+// with it.
+//
+// The passthrough case is the load-bearing one. hack/preview-e2e.sh matches
+// real event messages on a live cluster and the envtest suites compare exact
+// strings, so a note that already fits has to come back byte-identical — a
+// marker appended "just in case" would be a silent contract change at all
+// twenty emission sites.
+func TestTruncateEventNoteKeepsEveryNoteWithinTheAPIServersLimit(t *testing.T) {
+	// A note whose byte count lands one byte inside the budget's last rune, so
+	// the naive cut would split it. Two-byte runes for the 1008-byte case and
+	// three-byte runes for the 1007-byte one make the walk-back land on a
+	// different byte in each, which a single width could not distinguish.
+	budget := maxEventNoteBytes - len(eventNoteTruncationMarker)
+	splitTwoByteRune := strings.Repeat("a", budget-1) + strings.Repeat("é", 100)
+	splitThreeByteRune := strings.Repeat("a", budget-2) + strings.Repeat("€", 100)
+
+	tests := []struct {
+		name string
+		note string
+		// want is checked exactly when it is non-empty; the far-over cases only
+		// assert the invariants every case shares.
+		want string
+	}{
+		{
+			name: "an empty note",
+			note: "",
+			want: "",
+		},
+		{
+			name: "one byte under the limit",
+			note: strings.Repeat("a", maxEventNoteBytes-1),
+			want: strings.Repeat("a", maxEventNoteBytes-1),
+		},
+		{
+			// Exactly at the limit is accepted by the API server: its check is
+			// "longer than", not "as long as".
+			name: "exactly at the limit",
+			note: strings.Repeat("a", maxEventNoteBytes),
+			want: strings.Repeat("a", maxEventNoteBytes),
+		},
+		{
+			name: "one byte over the limit",
+			note: strings.Repeat("a", maxEventNoteBytes+1),
+			want: strings.Repeat("a", budget) + eventNoteTruncationMarker,
+		},
+		{
+			// The case that motivated the helper: ten joined child-delete errors
+			// off a full PaymentStack, flattened into one note.
+			name: "far over the limit",
+			note: strings.Repeat("a", 100*maxEventNoteBytes),
+			want: strings.Repeat("a", budget) + eventNoteTruncationMarker,
+		},
+		{
+			name: "the cut lands inside a two-byte rune",
+			note: splitTwoByteRune,
+			want: strings.Repeat("a", budget-1) + eventNoteTruncationMarker,
+		},
+		{
+			name: "the cut lands inside a three-byte rune",
+			note: splitThreeByteRune,
+			want: strings.Repeat("a", budget-2) + eventNoteTruncationMarker,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateEventNote(tc.note)
+
+			if len(got) > maxEventNoteBytes {
+				t.Errorf("len(truncateEventNote(...)) = %d bytes, want at most %d", len(got), maxEventNoteBytes)
+			}
+			// A note cut mid-rune reaches `kubectl describe` as a replacement
+			// character, which is a worse outcome than the truncation itself.
+			if !utf8.ValidString(got) {
+				t.Errorf("truncateEventNote(...) is not valid UTF-8: %q", got[max(0, len(got)-16):])
+			}
+			if got != tc.want {
+				t.Errorf("truncateEventNote(...) = %q..%q, want %q..%q",
+					got[:min(16, len(got))], got[max(0, len(got)-16):],
+					tc.want[:min(16, len(tc.want))], tc.want[max(0, len(tc.want)-16):])
+			}
+		})
 	}
 }

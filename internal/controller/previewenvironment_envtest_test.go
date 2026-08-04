@@ -35,7 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -87,14 +87,14 @@ func (c *fakeClock) advance(d time.Duration) { c.now = c.now.Add(d) }
 // newPaymentStackReconciler, plus the dependency neither of them has: the clock.
 func newPreviewEnvironmentReconciler(t *testing.T) (
 	*controller.PreviewEnvironmentReconciler,
-	*record.FakeRecorder,
+	*events.FakeRecorder,
 	*writeCounts,
 	*fakeClock,
 ) {
 	t.Helper()
 
 	counts := new(writeCounts)
-	recorder := record.NewFakeRecorder(32)
+	recorder := events.NewFakeRecorder(32)
 	clock := &fakeClock{now: time.Now()}
 	reconciler := &controller.PreviewEnvironmentReconciler{
 		Client:   writeCountingClient{Client: envtestClient(t), counts: counts},

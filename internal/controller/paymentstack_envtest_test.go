@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -95,11 +95,11 @@ func childNames(stack *platformv1alpha1.PaymentStack) []string {
 // newPaymentStackReconciler mirrors newReconciler: the reconciler under test, a
 // recorder whose events can be read back synchronously, and a count of the
 // writes each pass issued.
-func newPaymentStackReconciler(t *testing.T) (*controller.PaymentStackReconciler, *record.FakeRecorder, *writeCounts) {
+func newPaymentStackReconciler(t *testing.T) (*controller.PaymentStackReconciler, *events.FakeRecorder, *writeCounts) {
 	t.Helper()
 
 	counts := new(writeCounts)
-	recorder := record.NewFakeRecorder(32)
+	recorder := events.NewFakeRecorder(32)
 	reconciler := &controller.PaymentStackReconciler{
 		Client:   writeCountingClient{Client: envtestClient(t), counts: counts},
 		Recorder: recorder,
@@ -1145,7 +1145,7 @@ func releaseManagedApp(ctx context.Context, t *testing.T, namespace, name string
 // that need the message — the order the children were removed in, and the
 // flattening of a joined error — would be asserting on a substring of nothing if
 // they used the reason alone.
-func recordedEventMessages(t *testing.T, recorder *record.FakeRecorder) []string {
+func recordedEventMessages(t *testing.T, recorder *events.FakeRecorder) []string {
 	t.Helper()
 
 	var messages []string
@@ -1820,14 +1820,14 @@ func TestPaymentStackTeardownKeepsTheDatabaseWhileAManagedAppIsTerminating(t *te
 
 	appReconciler := &controller.ManagedAppReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("managedapp-controller"),
+		Recorder: mgr.GetEventRecorder("managedapp-controller"),
 	}
 	if err := appReconciler.SetupWithManager(mgr); err != nil {
 		t.Fatalf("set up the ManagedApp controller: %v", err)
 	}
 	stackReconciler := &controller.PaymentStackReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("paymentstack-controller"),
+		Recorder: mgr.GetEventRecorder("paymentstack-controller"),
 	}
 	if err := stackReconciler.SetupWithManager(mgr); err != nil {
 		t.Fatalf("set up the PaymentStack controller: %v", err)
@@ -1921,6 +1921,18 @@ func TestPaymentStackTeardownKeepsTheDatabaseWhileAManagedAppIsTerminating(t *te
 		}
 		return true
 	})
+
+	// The counterpart to the Created/Converging assertion in the ManagedApp suite,
+	// and the other half of what the fake recorder structurally cannot prove: an
+	// action is dropped by events.FakeRecorder and rejected by the API server when
+	// empty, so only a real broadcaster can show which exit an event came from.
+	// Every Deleted event this namespace ever sees is a teardown's — no orphan is
+	// reaped here — so the first match is as good as any.
+	deleted := waitForEventReason(ctx, t, namespace, eventReasonDeleted)
+	if deleted.Action != eventActionTearingDown {
+		t.Errorf("Deleted event action = %q, want %q (the exit the pass took)",
+			deleted.Action, eventActionTearingDown)
+	}
 }
 
 // The defect a live cluster found, as a test: on the demo cluster every child of
@@ -1961,7 +1973,7 @@ func TestPaymentStackBecomesReadyWhenItsDatabaseTurnsReadyLast(t *testing.T) {
 
 	stackReconciler := &controller.PaymentStackReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("paymentstack-controller"),
+		Recorder: mgr.GetEventRecorder("paymentstack-controller"),
 	}
 	if err := stackReconciler.SetupWithManager(mgr); err != nil {
 		t.Fatalf("set up the PaymentStack controller: %v", err)

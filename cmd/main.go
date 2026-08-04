@@ -58,11 +58,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The event recorder is built from the manager so events carry a source
-	// component and are batched through its shared broadcaster.
+	// The event recorder is built from the manager so events carry a reporting
+	// controller and are batched through its shared broadcaster. GetEventRecorder,
+	// not the deprecated GetEventRecorderFor: it hands back the events.k8s.io
+	// recorder the three reconcilers take, and the manager starts the broadcaster
+	// behind it on the first event, so there is nothing to start here.
 	reconciler := &controller.ManagedAppReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("managedapp-controller"),
+		Recorder: mgr.GetEventRecorder("managedapp-controller"),
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to set up the ManagedApp controller")
@@ -76,7 +79,7 @@ func main() {
 	// manager starts on a cluster where those CRDs are not installed at all.
 	stackReconciler := &controller.PaymentStackReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("paymentstack-controller"),
+		Recorder: mgr.GetEventRecorder("paymentstack-controller"),
 	}
 	if err := stackReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to set up the PaymentStack controller")
@@ -90,7 +93,7 @@ func main() {
 	// an hour has passed without spending one.
 	previewReconciler := &controller.PreviewEnvironmentReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("previewenvironment-controller"),
+		Recorder: mgr.GetEventRecorder("previewenvironment-controller"),
 		Now:      time.Now,
 	}
 	if err := previewReconciler.SetupWithManager(mgr); err != nil {

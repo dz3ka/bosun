@@ -31,7 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -66,7 +66,11 @@ type PreviewEnvironmentReconciler struct {
 	// Recorder publishes the events this controller emits. Required, and required
 	// to be non-nil: a nil recorder panics on the first state change rather than
 	// silently dropping the operator's only user-facing narration.
-	Recorder record.EventRecorder
+	//
+	// The events.k8s.io recorder, for the reason the sibling reconcilers carry
+	// it. This is the one controller with three exits rather than two, so it is
+	// the only one that names all three actions.
+	Recorder events.EventRecorder
 
 	// Now reads the wall clock. Required, and required to be non-nil for the same
 	// reason Recorder is: nothing here can decide whether an environment expired
@@ -128,8 +132,14 @@ func (r *PreviewEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.R
 			// error this teardown builds is an errors.Join today, but every one of them
 			// wraps an error from below, and a multi-line message breaks the Events table
 			// in `kubectl describe`.
-			r.Recorder.Event(&env, corev1.EventTypeWarning, reasonReconcileFailed,
-				strings.ReplaceAll(err.Error(), "\n", "; "))
+			//
+			// Truncated for that same uniformity, and because the error it wraps comes
+			// from the API server: an admission rejection or an apply conflict is text
+			// bosun neither writes nor bounds, and a note over the limit is rejected
+			// once and dropped, silent to this reconciler and to every test. err is
+			// returned intact.
+			r.Recorder.Eventf(&env, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionTearingDown,
+				"%s", truncateEventNote(strings.ReplaceAll(err.Error(), "\n", "; ")))
 		case done:
 			log.Info("PreviewEnvironment teardown complete")
 		default:
@@ -162,7 +172,8 @@ func (r *PreviewEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.R
 			// reported and retried; the retry is what re-runs the expiry, since the
 			// error path below returns no requeue.
 			err = fmt.Errorf("delete expired PreviewEnvironment %s: %w", req.NamespacedName, err)
-			r.Recorder.Event(&env, corev1.EventTypeWarning, reasonReconcileFailed, err.Error())
+			r.Recorder.Eventf(&env, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionExpiring,
+				"%s", err.Error())
 			return ctrl.Result{}, err
 		}
 
@@ -174,7 +185,7 @@ func (r *PreviewEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.R
 		// time. The re-issued Delete is harmless, and the bound is the cache: once it
 		// has caught up there is no third pass to be had.
 		log.Info("PreviewEnvironment expired", "ttlMinutes", *env.Spec.TTLMinutes)
-		r.Recorder.Eventf(&env, corev1.EventTypeNormal, reasonExpired,
+		r.Recorder.Eventf(&env, nil, corev1.EventTypeNormal, reasonExpired, actionExpiring,
 			"TTL of %d minutes elapsed at %s; deleting the environment",
 			*env.Spec.TTLMinutes, expiresAt(&env).UTC().Format(time.RFC3339))
 		return ctrl.Result{}, nil
@@ -188,7 +199,8 @@ func (r *PreviewEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err := r.ensureFinalizer(ctx, &env); err != nil {
 		err = client.IgnoreNotFound(err)
 		if err != nil {
-			r.Recorder.Event(&env, corev1.EventTypeWarning, reasonReconcileFailed, err.Error())
+			r.Recorder.Eventf(&env, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionConverging,
+				"%s", err.Error())
 		}
 		return ctrl.Result{}, err
 	}
@@ -199,7 +211,13 @@ func (r *PreviewEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.R
 		// child, so ensureChildStack returns one wrapped error and never an
 		// errors.Join. The pass continues, so the status still reports what was
 		// observed.
-		r.Recorder.Event(&env, corev1.EventTypeWarning, reasonReconcileFailed, ensureErr.Error())
+		//
+		// Truncated all the same. One error is not a short error: a rejected apply
+		// of a PaymentStack reports every field it conflicted on, and that list
+		// grows with the stack's app list, which the CRD caps at ten and nothing
+		// caps in bytes. ensureErr is still returned and logged in full.
+		r.Recorder.Eventf(&env, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionConverging,
+			"%s", truncateEventNote(ensureErr.Error()))
 	}
 
 	// ObservedGeneration and the conditions move together, so a reader never sees
@@ -238,7 +256,8 @@ func (r *PreviewEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.R
 			// workqueue (ADR-0017), and an environment becoming ready is bounded by the
 			// environment.
 			if readyChanged && ready.Status == metav1.ConditionTrue {
-				r.Recorder.Event(&env, corev1.EventTypeNormal, reasonAvailable, ready.Message)
+				r.Recorder.Eventf(&env, nil, corev1.EventTypeNormal, reasonAvailable, actionConverging,
+					"%s", ready.Message)
 			}
 		}
 	}
@@ -452,7 +471,8 @@ func (r *PreviewEnvironmentReconciler) tearDownStack(
 			// own finalizer, so this DELETE only *started* its teardown: the
 			// environment's finalizer stays on, which is the whole point of having one.
 			log.Info("Child deleted", "kind", "PaymentStack", "name", stack.Name)
-			r.Recorder.Eventf(env, corev1.EventTypeNormal, reasonDeleted, "Deleted PaymentStack %s", stack.Name)
+			r.Recorder.Eventf(env, nil, corev1.EventTypeNormal, reasonDeleted, actionTearingDown,
+				"Deleted PaymentStack %s", stack.Name)
 			return false, nil
 		}
 

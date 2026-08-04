@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,7 +41,7 @@ import (
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,6 +59,15 @@ import (
 // `kubectl describe`. The controller's own constants are unexported, and an
 // external test asserting on them would be asserting on a variable name rather
 // than on the string that reaches the cluster.
+// Event actions, restated as literals for the reason the reasons are: what
+// reaches the cluster is a string, and the controller's constants are
+// unexported. Only the real-manager tests can assert on these at all — the fake
+// recorder throws the action away.
+const (
+	eventActionConverging  = "Converging"
+	eventActionTearingDown = "TearingDown"
+)
+
 const (
 	eventReasonCreated             = "Created"
 	eventReasonDeleted             = "Deleted"
@@ -359,15 +369,18 @@ func captureLogs(ctx context.Context) (context.Context, *[]string) {
 // newReconciler builds the reconciler under test, a recorder whose events the
 // caller can read back, and a counter of the writes it issued.
 //
-// record.NewFakeRecorder is used rather than a broadcaster wired to the API
+// events.NewFakeRecorder is used rather than a broadcaster wired to the API
 // server because a broadcaster delivers asynchronously, which would turn every
 // event assertion into a poll; the one test that runs a real manager checks the
-// API-server-side Event objects instead.
-func newReconciler(t *testing.T) (*controller.ManagedAppReconciler, *record.FakeRecorder, *writeCounts) {
+// API-server-side Event objects instead. It is also the only recorder that can
+// answer these tests at all: the fake formats an event as "<type> <reason>
+// <note>" and drops the action entirely, so the action is provable only against
+// a real API server.
+func newReconciler(t *testing.T) (*controller.ManagedAppReconciler, *events.FakeRecorder, *writeCounts) {
 	t.Helper()
 
 	counts := new(writeCounts)
-	recorder := record.NewFakeRecorder(32)
+	recorder := events.NewFakeRecorder(32)
 	reconciler := &controller.ManagedAppReconciler{
 		Client:   writeCountingClient{Client: envtestClient(t), counts: counts},
 		Recorder: recorder,
@@ -446,7 +459,7 @@ func reconcileOnce(
 // recordedReasons drains the fake recorder. FakeRecorder formats each event as
 // "<type> <reason> <message>", so the first two fields are what a test asserts
 // on and the message is left to the humans reading kubectl describe.
-func recordedReasons(t *testing.T, recorder *record.FakeRecorder) []string {
+func recordedReasons(t *testing.T, recorder *events.FakeRecorder) []string {
 	t.Helper()
 
 	var reasons []string
@@ -473,7 +486,7 @@ func recordedReasons(t *testing.T, recorder *record.FakeRecorder) []string {
 // and stayed silent about the Service. The controller writes the message as
 // "Created <kind> <name>", which the recorder flattens onto the end of its own
 // "<type> <reason> " prefix — hence the fourth field.
-func recordedCreatedKinds(t *testing.T, recorder *record.FakeRecorder) []string {
+func recordedCreatedKinds(t *testing.T, recorder *events.FakeRecorder) []string {
 	t.Helper()
 
 	var kinds []string
@@ -3336,7 +3349,7 @@ func TestOwnedDeploymentIsRecreatedByWatch(t *testing.T) {
 
 	reconciler := &controller.ManagedAppReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("managedapp-controller"),
+		Recorder: mgr.GetEventRecorder("managedapp-controller"),
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		t.Fatalf("set up controller: %v", err)
@@ -3370,8 +3383,16 @@ func TestOwnedDeploymentIsRecreatedByWatch(t *testing.T) {
 	}
 
 	// The manager wires a real broadcaster, so here — unlike the direct-invocation
-	// tests — the events are Event objects in the API server.
-	waitForEventReason(ctx, t, namespace, eventReasonCreated)
+	// tests — the events are Event objects in the API server. That makes this the
+	// only place the action is visible: the fake recorder discards it, and the API
+	// server rejects an events.k8s.io/v1 Event whose action is empty, so a
+	// reconciler that stopped naming one would not fail this assertion — it would
+	// fail to publish the event at all and time out above.
+	created := waitForEventReason(ctx, t, namespace, eventReasonCreated)
+	if created.Action != eventActionConverging {
+		t.Errorf("Created event action = %q, want %q (the exit the pass took)",
+			created.Action, eventActionConverging)
+	}
 }
 
 // waitForDeployment polls until a Deployment exists whose UID differs from
@@ -3406,17 +3427,24 @@ func waitForDeployment(
 	return &found
 }
 
-func waitForEventReason(ctx context.Context, t *testing.T, namespace, reason string) {
+// waitForEventReason polls until an Event with the given reason exists in the
+// namespace and returns it, so a caller can assert on the fields the fake
+// recorder never sees — the action above all. The list is the core/v1 view: the
+// controllers publish through events.k8s.io/v1, and the API server serves the
+// same objects under both, mapping note onto message and action onto action.
+func waitForEventReason(ctx context.Context, t *testing.T, namespace, reason string) corev1.Event {
 	t.Helper()
 
+	var found corev1.Event
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, pollTimeout, true,
 		func(ctx context.Context) (bool, error) {
-			var events corev1.EventList
-			if err := apiClient.List(ctx, &events, client.InNamespace(namespace)); err != nil {
+			var list corev1.EventList
+			if err := apiClient.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 				return false, nil
 			}
-			for _, event := range events.Items {
+			for _, event := range list.Items {
 				if event.Reason == reason {
+					found = event
 					return true, nil
 				}
 			}
@@ -3424,5 +3452,103 @@ func waitForEventReason(ctx context.Context, t *testing.T, namespace, reason str
 		})
 	if err != nil {
 		t.Fatalf("wait for an Event with reason %q in %s: %v", reason, namespace, err)
+	}
+	return found
+}
+
+// The limit the controllers truncate their event notes to, proved against a
+// real kube-apiserver rather than restated from the source.
+//
+// It is not a limit any bosun code can enforce or observe at runtime. The
+// broadcaster writes events on its own goroutine and swallows the rejection —
+// twelve retries, a log line, and the event is gone — so the only place the
+// ceiling is visible at all is here, in a direct create. That makes this test
+// the thing that would notice if a future Kubernetes moved the number, which is
+// the risk the unexported constant carries.
+//
+// Three cases, and the third is the one worth the test: a note of 1024 runes
+// that are two bytes each is rejected, so the check counts bytes and not runes.
+// A rune-based truncation would pass every other assertion in this suite and
+// still lose half the events it was written to save.
+//
+// The events are created through the events.k8s.io/v1 API with EventTime set,
+// because that is exactly what makes the strict validation branch apply — the
+// deprecated recorder left EventTime zero, which is why this limit was
+// unreachable before the migration.
+func TestTheAPIServerRejectsAnEventNoteOverAThousandAndTwentyFourBytes(t *testing.T) {
+	ctx := t.Context()
+	c := envtestClient(t)
+	namespace := newNamespace(ctx, t, c)
+
+	tests := []struct {
+		name       string
+		note       string
+		wantStored bool
+	}{
+		{
+			// "Longer than", not "as long as": the boundary the truncation aims at.
+			name:       "exactly 1024 bytes",
+			note:       strings.Repeat("a", 1024),
+			wantStored: true,
+		},
+		{
+			name:       "1025 bytes",
+			note:       strings.Repeat("a", 1025),
+			wantStored: false,
+		},
+		{
+			name:       "1024 runes of two bytes each",
+			note:       strings.Repeat("é", 1024),
+			wantStored: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			event := &eventsv1.Event{
+				ObjectMeta:          metav1.ObjectMeta{GenerateName: "note-limit-", Namespace: namespace},
+				EventTime:           metav1.NowMicro(),
+				ReportingController: "bosun.dev/note-limit-test",
+				ReportingInstance:   "note-limit-test",
+				Action:              eventActionConverging,
+				Reason:              eventReasonReconcileFailed,
+				Type:                corev1.EventTypeWarning,
+				Regarding: corev1.ObjectReference{
+					Kind: "Namespace", Name: namespace, Namespace: namespace, APIVersion: "v1",
+				},
+				Note: tc.note,
+			}
+
+			err := c.Create(ctx, event)
+
+			if tc.wantStored {
+				if err != nil {
+					t.Fatalf("create an Event with a %d-byte note: %v", len(tc.note), err)
+				}
+				var stored eventsv1.Event
+				key := types.NamespacedName{Namespace: namespace, Name: event.Name}
+				if err := c.Get(ctx, key, &stored); err != nil {
+					t.Fatalf("read back the Event the API server accepted: %v", err)
+				}
+				if stored.Note != tc.note {
+					t.Errorf("stored note is %d bytes, want the %d it was created with",
+						len(stored.Note), len(tc.note))
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("the API server accepted a %d-byte note; the truncation this suite "+
+					"pins would be unnecessary", len(tc.note))
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("create failed with %v, want an Invalid error naming the note's length", err)
+			}
+			// Named explicitly, because an Invalid error for some unrelated field
+			// would otherwise let this case pass without the limit being involved
+			// at all.
+			if !strings.Contains(err.Error(), "message") {
+				t.Errorf("create was rejected for %v, want a rejection naming the message field", err)
+			}
+		})
 	}
 }

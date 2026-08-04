@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -106,7 +106,15 @@ type ManagedAppReconciler struct {
 	// Recorder publishes the three events this controller emits. It is required:
 	// a nil recorder panics on the first state change rather than silently
 	// dropping the operator's only user-facing narration.
-	Recorder record.EventRecorder
+	//
+	// It is the events.k8s.io recorder, not the deprecated record.EventRecorder:
+	// the manager's own recorder provider drives both broadcasters off one lazy
+	// recorder, so this side of the migration costs no start-up wiring. The
+	// interface has a single method — Eventf, with an action and a related object
+	// — which is why every site below passes a format string even when the note
+	// is already formatted, and nil for the related object (a child named there
+	// would add a field to the stream ADR-0017 pins).
+	Recorder events.EventRecorder
 }
 
 // Reconcile drives one ManagedApp towards its desired state and records what it
@@ -160,8 +168,14 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// of both child deletes, and Error() joins with "\n" — which breaks the
 			// Events table in `kubectl describe`, in precisely the two-children-
 			// rejected case this event exists to report.
-			r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed,
-				strings.ReplaceAll(err.Error(), "\n", "; "))
+			//
+			// And truncated, because a joined error is also how a note outgrows the
+			// API server's limit — a limit enforced by rejecting the event once, on
+			// the broadcaster's goroutine, with no retry and no error this
+			// reconciler or any test can see. The full error is still what this
+			// pass returns and logs.
+			r.Recorder.Eventf(&app, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionTearingDown,
+				"%s", truncateEventNote(strings.ReplaceAll(err.Error(), "\n", "; ")))
 		}
 		return ctrl.Result{}, err
 	}
@@ -182,19 +196,23 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// Never an errors.Join, so no flattening: ensureFinalizer makes one write
 			// and returns one wrapped error or nothing, so its Error() is a single
 			// line already.
-			r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed, err.Error())
+			r.Recorder.Eventf(&app, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionConverging,
+				"%s", err.Error())
 		}
 		return ctrl.Result{}, err
 	}
 
 	dep, ensureErr := r.ensureOwnedObjects(ctx, &app)
 	if ensureErr != nil {
-		// Flattened for the same reason tearDown's funnel above flattens: this error
-		// can be an errors.Join over the four observability applies, and Error()
-		// joins with "\n", which breaks the Events table in `kubectl describe` —
-		// in precisely the several-objects-rejected case this event exists to report.
-		r.Recorder.Event(&app, corev1.EventTypeWarning, reasonReconcileFailed,
-			strings.ReplaceAll(ensureErr.Error(), "\n", "; "))
+		// Flattened and truncated for the same reasons tearDown's funnel above is:
+		// this error can be an errors.Join over the four observability applies, so
+		// Error() joins with "\n", which breaks the Events table in `kubectl
+		// describe` — in precisely the several-objects-rejected case this event
+		// exists to report — and six joined apply conflicts run well past the note
+		// limit the API server enforces by dropping the event. ensureErr itself is
+		// returned whole.
+		r.Recorder.Eventf(&app, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionConverging,
+			"%s", truncateEventNote(strings.ReplaceAll(ensureErr.Error(), "\n", "; ")))
 	}
 
 	// ObservedGeneration and the conditions move together, so a reader never
@@ -235,7 +253,8 @@ func (r *ManagedAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// Announced only after the API server has stored it, so the event
 			// cannot claim an availability no reader can go and verify.
 			if readyChanged && ready.Status == metav1.ConditionTrue {
-				r.Recorder.Event(&app, corev1.EventTypeNormal, reasonAvailable, ready.Message)
+				r.Recorder.Eventf(&app, nil, corev1.EventTypeNormal, reasonAvailable, actionConverging,
+					"%s", ready.Message)
 			}
 		}
 	}
@@ -331,7 +350,8 @@ func (r *ManagedAppReconciler) tearDown(ctx context.Context, app *platformv1alph
 		// Narrated only on the pass that actually removed something, so a repeat
 		// pass stays as quiet as a converged reconcile does.
 		log.Info("Owned object deleted", "kind", kind, "name", app.Name)
-		r.Recorder.Eventf(app, corev1.EventTypeNormal, reasonDeleted, "Deleted %s %s", kind, app.Name)
+		r.Recorder.Eventf(app, nil, corev1.EventTypeNormal, reasonDeleted, actionTearingDown,
+			"Deleted %s %s", kind, app.Name)
 		return nil
 	}
 
@@ -746,7 +766,8 @@ func (r *ManagedAppReconciler) recordOwnedObjectChange(
 	switch {
 	case before == "":
 		logf.FromContext(ctx).Info("Owned object converged", "kind", kind, "name", name, "operation", "created")
-		r.Recorder.Eventf(app, corev1.EventTypeNormal, reasonCreated, "Created %s %s", kind, name)
+		r.Recorder.Eventf(app, nil, corev1.EventTypeNormal, reasonCreated, actionConverging,
+			"Created %s %s", kind, name)
 	case before != after:
 		logf.FromContext(ctx).Info("Owned object converged", "kind", kind, "name", name, "operation", "updated")
 	}

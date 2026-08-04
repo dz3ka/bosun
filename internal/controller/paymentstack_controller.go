@@ -25,7 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -60,7 +60,11 @@ type PaymentStackReconciler struct {
 	// Recorder publishes the events this controller emits. Required, and required
 	// to be non-nil: a nil recorder panics on the first state change rather than
 	// silently dropping the operator's only user-facing narration.
-	Recorder record.EventRecorder
+	//
+	// The events.k8s.io recorder, for the reason ManagedAppReconciler's field
+	// carries it: Eventf is the interface's only method, so every site names an
+	// action and passes nil for the related object.
+	Recorder events.EventRecorder
 }
 
 // Reconcile drives one PaymentStack towards its desired state and records what
@@ -99,8 +103,13 @@ func (r *PaymentStackReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			// several children, and Error() joins with "\n" — which breaks the Events
 			// table in `kubectl describe`, in exactly the several-children-rejected
 			// case this event exists to report.
-			r.Recorder.Event(&stack, corev1.EventTypeWarning, reasonReconcileFailed,
-				strings.ReplaceAll(err.Error(), "\n", "; "))
+			//
+			// And truncated because that same join is what can outgrow the API
+			// server's note limit: a stack may carry ten apps, and ten ordinary
+			// delete errors are past 1024 bytes together. The full error is what
+			// this pass returns, so nothing the note drops is lost.
+			r.Recorder.Eventf(&stack, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionTearingDown,
+				"%s", truncateEventNote(strings.ReplaceAll(err.Error(), "\n", "; ")))
 		case done:
 			log.Info("PaymentStack teardown complete")
 		default:
@@ -122,18 +131,23 @@ func (r *PaymentStackReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.ensureFinalizer(ctx, &stack); err != nil {
 		err = client.IgnoreNotFound(err)
 		if err != nil {
-			r.Recorder.Event(&stack, corev1.EventTypeWarning, reasonReconcileFailed, err.Error())
+			r.Recorder.Eventf(&stack, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionConverging,
+				"%s", err.Error())
 		}
 		return ctrl.Result{}, err
 	}
 
 	childConditions, ensureErr := r.ensureStackChildren(ctx, &stack)
 	if ensureErr != nil {
-		// Flattened for the same reason tearDown's funnel flattens: this error can
-		// be an errors.Join over several children, and Error() joins with newlines,
-		// which breaks the Events table in `kubectl describe`.
-		r.Recorder.Event(&stack, corev1.EventTypeWarning, reasonReconcileFailed,
-			strings.ReplaceAll(ensureErr.Error(), "\n", "; "))
+		// Flattened and truncated for the same reasons tearDown's funnel flattens
+		// and truncates: this error can be an errors.Join over several children, so
+		// Error() joins with newlines, which breaks the Events table in `kubectl
+		// describe`, and its length grows with the stack until the API server
+		// refuses the event outright — a rejection that is not retried and is
+		// silent to this reconciler and to every test. ensureErr itself is
+		// returned untouched.
+		r.Recorder.Eventf(&stack, nil, corev1.EventTypeWarning, reasonReconcileFailed, actionConverging,
+			"%s", truncateEventNote(strings.ReplaceAll(ensureErr.Error(), "\n", "; ")))
 	}
 
 	// ObservedGeneration and the conditions move together, so a reader never sees
@@ -169,7 +183,8 @@ func (r *PaymentStackReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			// than the workqueue (ADR-0017), and a stack becoming ready is bounded by
 			// the stack.
 			if readyChanged && ready.Status == metav1.ConditionTrue {
-				r.Recorder.Event(&stack, corev1.EventTypeNormal, reasonAvailable, ready.Message)
+				r.Recorder.Eventf(&stack, nil, corev1.EventTypeNormal, reasonAvailable, actionConverging,
+					"%s", ready.Message)
 			}
 		}
 	}
@@ -289,7 +304,8 @@ func (r *PaymentStackReconciler) tearDownOrdered(
 		// Narrated only on the pass that actually removed something, so the passes
 		// spent waiting are as quiet as a converged reconcile.
 		log.Info("Child deleted", "kind", managedAppKind, "name", child.Name)
-		r.Recorder.Eventf(stack, corev1.EventTypeNormal, reasonDeleted, "Deleted %s %s", managedAppKind, child.Name)
+		r.Recorder.Eventf(stack, nil, corev1.EventTypeNormal, reasonDeleted, actionTearingDown,
+			"Deleted %s %s", managedAppKind, child.Name)
 	}
 
 	// Joined rather than returned on the first failure, for ensureStackChildren's
@@ -332,7 +348,8 @@ func (r *PaymentStackReconciler) tearDownOrdered(
 		}
 
 		log.Info("Child deleted", "kind", gvk.Kind, "name", name)
-		r.Recorder.Eventf(stack, corev1.EventTypeNormal, reasonDeleted, "Deleted %s %s", gvk.Kind, name)
+		r.Recorder.Eventf(stack, nil, corev1.EventTypeNormal, reasonDeleted, actionTearingDown,
+			"Deleted %s %s", gvk.Kind, name)
 		return nil
 	}
 
@@ -553,7 +570,7 @@ func (r *PaymentStackReconciler) reapOrphanedChildren(
 		// beside teardown's, and the two mean different things — one is a stack going
 		// away, the other a stack that shrank.
 		log.Info("Orphaned child deleted", "kind", managedAppKind, "name", child.Name)
-		r.Recorder.Eventf(stack, corev1.EventTypeNormal, reasonDeleted,
+		r.Recorder.Eventf(stack, nil, corev1.EventTypeNormal, reasonDeleted, actionConverging,
 			"Deleted orphaned %s %s", managedAppKind, child.Name)
 	}
 

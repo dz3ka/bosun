@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Draft v1.0 |
+| **Status** | v1.0 — implemented through M7c; see the README capstone for what was and was not delivered |
 | **Language / stack** | Go 1.24+, kubebuilder/controller-runtime, Helm, ArgoCD, Terraform (bootstrap), OpenTelemetry/Prometheus/Grafana |
 | **Repo** | `bosun` |
 | **Portfolio role** | Platform-engineering / solutions-architect capstone; deployment backbone for payment-rail and Tollgate |
