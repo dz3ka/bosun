@@ -1,13 +1,12 @@
-# Learning notes
+# Design notes
 
-Bosun is a Go-learning project as much as a portfolio one. Where
-[`docs/adr/`](../adr/) records *what* was decided and why, these notes record
-*what was learned building it* — the language mechanics behind the code, the
-failure modes it avoids, and the bugs a newcomer to Go would plausibly have
-written instead.
+Go/Kubernetes design notes, per subsystem. Where [`docs/adr/`](../adr/) records
+*what* was decided and why, these notes record the language mechanics behind
+the code, the failure modes it avoids, and the bugs a less careful
+implementation would plausibly have shipped instead.
 
-One note per milestone (or per non-trivial design decision that earns one).
-Numbering is sequential at creation (`NNNN-kebab-title.md`). Unlike ADRs, these
+One note per shipped increment, plus one for any non-trivial design decision
+that earns it. Numbering is sequential at creation (`NNNN-kebab-title.md`). Unlike ADRs, these
 are **not** immutable: a note may be corrected or extended if it turns out to be
 wrong, since it documents understanding rather than a commitment.
 

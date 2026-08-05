@@ -2,15 +2,14 @@
 
 | | |
 |---|---|
-| **Status** | v1.0 — implemented through M7c; see the README capstone for what was and was not delivered |
-| **Language / stack** | Go 1.24+, kubebuilder/controller-runtime, Helm, ArgoCD, Terraform (bootstrap), OpenTelemetry/Prometheus/Grafana |
+| **Status** | v1.0 — feature-complete; see [`docs/capstone.md`](docs/capstone.md) for what was and was not delivered |
+| **Language / stack** | Go 1.26+, kubebuilder/controller-runtime, Helm, ArgoCD, Terraform (bootstrap), OpenTelemetry/Prometheus/Grafana |
 | **Repo** | `bosun` |
-| **Portfolio role** | Platform-engineering / solutions-architect capstone; deployment backbone for payment-rail and Tollgate |
-| **Learning role** | Advanced Go (controller-runtime, reconcile loops) + infrastructure-as-code discipline |
+| **Role** | Deployment backbone for payment-rail and Tollgate, built on controller-runtime with infrastructure-as-code discipline |
 
 ## 1. Problem statement
 
-The portfolio's payment stack (payment-rail, Tollgate) involves multiple services, Postgres, Kafka/Redpanda, Redis, secrets, chain RPC configuration, and an observability stack. Deploying that by hand-written YAML is error-prone and demonstrates nothing. Real platform teams solve this with golden paths: a small set of custom resources and GitOps automation that turn "I want a payment stack in this environment" into a declarative, reconciled, observable reality.
+The payment stack (payment-rail, Tollgate) involves multiple services, Postgres, Kafka/Redpanda, Redis, secrets, chain RPC configuration, and an observability stack. Deploying that by hand-written YAML is error-prone and demonstrates nothing. Real platform teams solve this with golden paths: a small set of custom resources and GitOps automation that turn "I want a payment stack in this environment" into a declarative, reconciled, observable reality.
 
 Bosun is that platform in miniature: a Kubernetes operator exposing opinionated CRDs, plus the GitOps, secrets, and observability scaffolding around it. Its acceptance test is blunt: `kubectl apply -f demo/paymentstack.yaml` on a fresh cluster produces a working, observable payment-rail + Tollgate environment with zero manual steps.
 
@@ -71,7 +70,7 @@ Design tension to showcase (and write up): composing third-party operators vs. o
 
 ADR seeds: CRD granularity (one fat CRD vs. composition), server-side apply vs. create/update, secrets approach, preview-env lifecycle ownership (CI vs. controller), why level-triggered reconciliation.
 
-## 8. Milestones (each = one /ship cycle; mentor lesson mandatory per milestone)
+## 8. Milestones
 
 | # | Milestone | Key Go learning objectives |
 |---|-----------|---------------------------|
@@ -89,7 +88,7 @@ ADR seeds: CRD granularity (one fat CRD vs. composition), server-side apply vs. 
 - Fresh kind cluster → `make demo` → working payment-rail + Tollgate with dashboards in ≤ 15 minutes, no manual steps.
 - Chaos suite green: deletion of a *watched* owned resource converges to `Ready` within 2 minutes; the four unwatched kinds (ADR-0055; ADR-0066 moved the CNPG `Cluster` and the Redpanda `Topic` off that list) are asserted against their real contract — absent until the parent reconciles again — rather than against convergence.
 - A PR to payment-rail produces a preview environment automatically; closing the PR removes it completely.
-- ≥ 8 ADRs, runbooks, C4 diagrams, and the mentor-generated `docs/learning/` journal; repo reads as a platform team's reference implementation.
+- ≥ 8 ADRs, runbooks, C4 diagrams, and per-subsystem design notes in `docs/learning/`; repo reads as a platform team's reference implementation.
 
 ## 10. Risks and open questions
 
